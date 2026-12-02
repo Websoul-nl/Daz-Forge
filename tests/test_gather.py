@@ -1,11 +1,14 @@
 import json
 from pathlib import Path
+from threading import Event
 from xml.sax.saxutils import quoteattr
 from zipfile import ZipFile
 
 import pytest
 
+from forge.analyzer import gather
 from forge.analyzer.gather import _normalized_path, is_daz_base_file
+from forge.analyzer.scan_progress import InspectionCancelled, ScanControl
 from forge.analyzer.source import SourceScanError, scan_source
 from forge.analyzer.support import parse_support_metadata
 from forge.packager.dim import build_dim_package
@@ -51,6 +54,80 @@ TEXTURE = "Runtime/Textures/Artist/Sporty/Diffuse.jpg"
 NORMAL = "Runtime/Textures/Artist/Sporty/Normal.jpg"
 UNKNOWN = "Runtime/Textures/AnotherVendor/Shared.jpg"
 FOREIGN = "Runtime/Textures/Artist/Sporty/OtherProduct.jpg"
+
+
+def test_dson_image_display_labels_are_not_independent_dependencies():
+    doc = {
+        "asset_info": {"id": "/Props/Moved Preset.duf"},
+        "image_library": [{"id": "image.png", "name": "image.png", "map": [
+            {"label": "image.png", "url": "/Runtime/Textures/Artist/image.png"},
+        ]}],
+        "scene": {"nodes": [{"url": "relative.duf"}]},
+    }
+    assert set(gather._references(json.dumps(doc).encode(), "Props/Test.duf")) == {
+        "Runtime/Textures/Artist/image.png", "Props/relative.duf",
+    }
+
+
+def test_ownership_progress_does_not_probe_unrelated_declarations(tmp_path, monkeypatch):
+    root = tmp_path / "Library"
+    asset = "Props/Wanted.duf"
+    write(root / asset, dson(asset, []))
+    selected = write(root / "Runtime/Support/Selected.dsx", dsx_xml([asset], []))
+    for batch in range(4):
+        names = [f"People/Unrelated/Bank{batch}/File{i}.duf" for i in range(20)]
+        write(root / f"Runtime/Support/Bank{batch}.dsx", dsx_xml(names, []))
+    lookups = []
+    real_lookup = gather.find_library_file
+
+    def track(roots, path):
+        lookups.append(path)
+        return real_lookup(roots, path)
+
+    monkeypatch.setattr(gather, "find_library_file", track)
+    updates = []
+    scan = gather.gather_dsx(selected, control=ScanControl(notify=updates.append, interval=0))
+    assert asset in {file.content_path for file in scan.files}
+    assert not any("Unrelated" in path for path in lookups)
+    assert max(event.checked for event in updates if event.unit == "neighboring manifests checked") == 4
+    done = updates[-1]
+    assert done.unit == "paths checked"
+    assert done.resolved == 2 and done.queued == 0
+
+
+def test_gather_can_stop_during_neighboring_manifest_scan(tmp_path):
+    root = tmp_path / "Library"
+    asset = "Props/Owned.duf"
+    write(root / asset, dson(asset, []))
+    selected = write(root / "Runtime/Support/Selected.dsx", dsx_xml([asset], []))
+    write(root / "Runtime/Support/Other1.dsx", dsx_xml(["Props/Other1.duf"], []))
+    write(root / "Runtime/Support/Other2.dsx", dsx_xml(["Props/Other2.duf"], []))
+    stopped = Event()
+    updates = []
+
+    def on_progress(event):
+        updates.append(event)
+        if event.unit == "neighboring manifests checked" and event.checked == 1:
+            stopped.set()
+
+    with pytest.raises(InspectionCancelled):
+        gather.gather_dsx(selected, control=ScanControl(notify=on_progress, cancelled=stopped.is_set, interval=0))
+    assert updates[-1].checked == 1
+    assert not any(event.resolved is not None for event in updates)
+
+
+def test_escaped_ownership_only_applies_when_the_literal_name_is_absent(tmp_path):
+    root = tmp_path / "Library"
+    plain = "Props/Shared Cover.duf"
+    literal = "Props/Shared%20Cover.duf"
+    write(root / plain, dson(plain, []))
+    literal_file = write(root / literal, dson(literal, []))
+    selected = write(root / "Runtime/Support/Selected.dsx", dsx_xml([plain], []))
+    write(root / "Runtime/Support/Other.dsx", dsx_xml([literal], []))
+    assert plain in {file.content_path for file in gather.gather_dsx(selected).files}
+    literal_file.unlink()
+    assert next(item.status for item in gather.gather_dsx(selected).gathered_files
+                if item.content_path == plain) == "external"
 
 
 def product(tmp_path: Path) -> tuple[Path, Path]:

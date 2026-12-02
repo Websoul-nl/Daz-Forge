@@ -1,0 +1,296 @@
+(function () {
+    var morphName = /* MORPH_NAME */ null;
+    var tolerance = 0.0001;
+    var g9Asset = "/data/daz 3d/genesis 9/base/genesis9.dsf";
+    var jointControls = [
+        "getOriginXControl", "getOriginYControl", "getOriginZControl",
+        "getEndXControl", "getEndYControl", "getEndZControl"
+    ];
+    var orientationControls = ["getOrientXControl", "getOrientYControl", "getOrientZControl"];
+    var transformControls = [
+        "getXPosControl", "getYPosControl", "getZPosControl",
+        "getXRotControl", "getYRotControl", "getZRotControl",
+        "getScaleControl", "getXScaleControl", "getYScaleControl", "getZScaleControl"
+    ];
+    var stockMorphs = {
+        body_bs_Navel_HD3: 1,
+        head_bs_MouthRealism_HD3: 1,
+        facs_bs_EyeLookOutRight: 0.2,
+        facs_bs_EyeLookOutLeft: 0.2
+    };
+
+    function near(a, b) {
+        return isFinite(a) && isFinite(b) && Math.abs(a - b) <= tolerance;
+    }
+
+    function requireState(ok, message) {
+        if (!ok) throw new Error(message);
+    }
+
+    function numericProperty(node, method) {
+        var prop = typeof node[method] === "function" ? node[method]() : null;
+        requireState(prop && prop.isNumeric(), "Missing " + method + " on " + node.getLabel() + ".");
+        return prop;
+    }
+
+    function staticAtZero(prop) {
+        var keys = prop.getNumKeys();
+        return keys === 0 || (keys === 1 && String(prop.getKeyTime(0)) === "0");
+    }
+
+    function plainTransform(node, eyeLook) {
+        for (var i = 0; i < transformControls.length; i++) {
+            var prop = numericProperty(node, transformControls[i]);
+            var expected = i >= 6 ? 1 : 0;
+            // Stock G9 Eye Look Out drives a side-side rotation without a keyed pose.
+            var evaluated = i === 4 && Object.prototype.hasOwnProperty.call(eyeLook, node.getName()) ?
+                            eyeLook[node.getName()] : expected;
+            requireState(near(prop.getValue(), evaluated) && near(prop.getRawValue(), expected)
+                         && staticAtZero(prop),
+                         "Use an unposed, unanimated G9 at the origin. Check " +
+                         node.getLabel() + " / " + prop.getLabel() + ".");
+        }
+    }
+
+    function selectedMorph(object, name) {
+        var matches = [], active = [], eyeLook = {l_eye: 0, r_eye: 0};
+        for (var i = 0; i < object.getNumModifiers(); i++) {
+            var modifier = object.getModifier(i);
+            if (!modifier.inherits("DzMorph")) continue;
+            var key = modifier.getName(), prop = modifier.getValueControl(), value = prop.getValue();
+            if (key === name || prop.getLabel() === name) matches.push(modifier);
+            if (key === "facs_bs_EyeLookOutLeft") eyeLook.l_eye = -30 * value;
+            if (key === "facs_bs_EyeLookOutRight") eyeLook.r_eye = 30 * value;
+            if (!near(value, 0) && !(Object.prototype.hasOwnProperty.call(stockMorphs, key) &&
+                                    value >= 0 && value <= stockMorphs[key] + tolerance)) {
+                active.push(key);
+            }
+        }
+        requireState(matches.length === 1,
+                     matches.length ? "More than one morph matches that name. Use its internal name." :
+                                      "The specified morph was not found on the selected figure.");
+        var morph = matches[0], control = morph.getValueControl();
+        requireState(active.length === 1 && active[0] === morph.getName() &&
+                     near(control.getValue(), 1) && near(control.getRawValue(), 1),
+                     "Set the converted morph to 100% and turn off all other character shapes.");
+        requireState(near(control.getDefaultValue(), 0) && !control.isLocked() &&
+                     staticAtZero(control) && control.getNumControllers() === 0 &&
+                     control.getNumSlaveControllers() === 0,
+                     "Use a fresh, editable morph with no animation or existing links. " +
+                     "This script does not replace existing rig links.");
+        return {modifier: morph, eyeLook: eyeLook};
+    }
+
+    function stockProperties(nodes, getters) {
+        var entries = [];
+        for (var i = 0; i < nodes.length; i++) {
+            for (var j = 0; j < getters.length; j++) {
+                var p = numericProperty(nodes[i], getters[j]), stock = p.getDefaultValue();
+                requireState(near(p.getRawValue(), stock) && near(p.getValue(), stock) &&
+                             p.rawValueIsDefinitionValue() && staticAtZero(p),
+                             "The existing rig is not stock at " + nodes[i].getLabel() +
+                             " / " + p.getName() + ". Use a fresh G9.");
+                entries.push({name: nodes[i].getName(), prop: p, stock: stock});
+            }
+        }
+        return entries;
+    }
+
+    function verify(entries, fraction) {
+        for (var i = 0; i < entries.length; i++) {
+            var row = entries[i];
+            var expected = row.stock + fraction * (row.fitted - row.stock);
+            requireState(near(row.prop.getValue(), expected),
+                         "Rig readback failed at " + Math.round(fraction * 100) + "%: " +
+                         row.name + " / " + row.prop.getName() + ".");
+        }
+    }
+
+    function rollback(dial, originalDial, joints, axes) {
+        // Native ERC Freeze can leave links behind when the undo hold is canceled.
+        // Remove only links sourced from this previously unlinked dial and targeting this fit's joints.
+        var owned = {}, links = dial.getSlaveControllerList(), targets = [];
+        for (var i = 0; i < joints.length; i++) {
+            var row = joints[i];
+            owned[row.name + "/" + row.prop.getName()] = row.prop;
+        }
+        for (var i = 0; i < links.length; i++) {
+            var link = links[i], target = link.getOwner(), owner = target && target.getOwner();
+            var expected = owner && owned[owner.getName() + "/" + target.getName()];
+            requireState(expected && pointersAreEqual(expected, target) && link.inherits("DzERCLink") &&
+                         pointersAreEqual(link.getProperty(), dial),
+                         "Found an unexpected link during rollback.");
+            targets.push(target);
+        }
+        for (var i = 0; i < links.length; i++) targets[i].removeController(links[i]);
+        var entries = joints.concat(axes);
+        for (var i = 0; i < entries.length; i++) {
+            var row = entries[i];
+            if (!near(row.prop.getRawValue(), row.stock)) row.prop.setValue(row.stock);
+            row.fitted = row.stock;
+        }
+        if (!near(dial.getRawValue(), originalDial)) dial.setValue(originalDial);
+        requireState(near(dial.getRawValue(), originalDial) && near(dial.getValue(), originalDial) &&
+                     staticAtZero(dial) && dial.getNumSlaveControllers() === 0,
+                     "The morph dial did not return to its original state.");
+        for (var i = 0; i < entries.length; i++) {
+            var prop = entries[i].prop;
+            requireState(prop.rawValueIsDefinitionValue() && staticAtZero(prop),
+                         "Rig channel definition or key timing did not return to its original state.");
+        }
+        verify(entries, 0);
+    }
+
+    function fit(figure, name, report) {
+        requireState(figure && figure.inherits("DzFigure") && figure.assetUri &&
+                     String(figure.assetUri.filePath).toLowerCase() === g9Asset &&
+                     !figure.getFollowTarget(), "Select the root of a fresh Genesis 9 figure.");
+        report.figure = figure.getLabel();
+        requireState(String(Scene.getTime()) === "0", "Switch to frame 0.");
+        requireState(typeof DzShapeRiggingAdjuster === "function" && typeof DzERCFreeze === "function",
+                     "This Daz Studio installation does not provide both rig fitting and ERC Freeze.");
+        var object = figure.getObject(), shape = object && object.getCurrentShape();
+        var lod = shape && shape.findProperty("lodlevel");
+        requireState(lod && lod.getValue() === 0 && shape.getGeometry().getNumVertices() === 25182,
+                     "Set Genesis 9 Resolution Level to Base.");
+        var selection = selectedMorph(object, name), morph = selection.modifier;
+        var dial = morph.getValueControl(), bones = figure.getAllBones();
+        requireState(bones.length && figure.findBone("l_shin") && figure.findBone("r_shin"),
+                     "The Genesis 9 skeleton is incomplete.");
+        var nodes = [figure].concat(bones);
+        for (var i = 0; i < nodes.length; i++) plainTransform(nodes[i], selection.eyeLook);
+        var joints = stockProperties(nodes, jointControls);
+        var axes = stockProperties(nodes, orientationControls);
+        var changes = [], changedBones = {}, originalDial = dial.getRawValue();
+        report.morph = morph.getName();
+        report.phase = "adjust";
+        UndoStack.beginHold();
+        try {
+            requireState(UndoStack.canPushItems(), "Undo is unavailable. The rig was not changed.");
+            object.forceCacheUpdate(figure, false);
+            var adjuster = new DzShapeRiggingAdjuster();
+            adjuster.setFigure(figure);
+            adjuster.setAdjustCenterPoints(true);
+            adjuster.setAdjustEndPoints(true);
+            adjuster.setAdjustOrientation(false);
+            adjuster.setAdjustFollowTarget(false);
+            requireState(adjuster.doAdjustments(), "Daz Studio could not fit the joint centers and endpoints.");
+            for (var j = 0; j < joints.length; j++) {
+                var joint = joints[j], fitted = joint.prop.getValue();
+                requireState(isFinite(fitted), "The fitted rig contains an invalid joint coordinate.");
+                joint.fitted = fitted;
+                if (!near(fitted, joint.stock)) {
+                    changes.push(joint.prop);
+                    changedBones[joint.name] = true;
+                }
+            }
+            for (var k = 0; k < axes.length; k++) axes[k].fitted = axes[k].stock;
+            verify(axes, 1);
+            requireState(changes.length > 0, "No joint changes were needed. No rig links were added.");
+            report.phase = "link";
+            var freezer = new DzERCFreeze();
+            freezer.setControllerNode(figure);
+            freezer.setControllerProperty(dial);
+            freezer.setPropertiesToFreeze(changes);
+            freezer.setKeyed(false);
+            freezer.setRestoreFigure(false);
+            freezer.setRestoreRigging(true);
+            freezer.setRestoreSelectedItems(false);
+            freezer.setApplyController(true);
+            requireState(freezer.doFreeze(), "Daz Studio could not link the fitted rig to the morph.");
+            requireState(dial.getNumSlaveControllers() === changes.length,
+                         "The number of driven rig channels did not match the fit.");
+            report.phase = "verify";
+            var samples = [0, 0.5, 1];
+            for (var s = 0; s < samples.length; s++) {
+                var fraction = samples[s];
+                dial.setValue(fraction);
+                requireState(near(dial.getValue(), fraction), "The morph dial did not reach the test value.");
+                verify(joints, fraction);
+                verify(axes, fraction);
+            }
+            object.forceCacheUpdate(figure, false);
+            UndoStack.drop();
+        } catch (error) {
+            UndoStack.cancel();
+            report.rollback_verified = false;
+            try {
+                rollback(dial, originalDial, joints, axes);
+                object.forceCacheUpdate(figure, false);
+                report.rollback_verified = true;
+            } catch (rollbackError) {
+                throw new Error(error.message + " Rollback could not be verified: " + rollbackError.message +
+                                " Discard this test copy.");
+            }
+            throw error;
+        }
+        report.bones_changed = Object.keys(changedBones).length;
+        report.linked_channels = changes.length;
+        report.verified_dial_percent = [0, 50, 100];
+        report.knees = {};
+        for (var side = 0; side < 2; side++) {
+            var key = side ? "r_shin" : "l_shin", start = [], end = [];
+            for (var j = 0; j < joints.length; j++) {
+                var row = joints[j];
+                if (row.name === key && /Origin$/.test(row.prop.getName())) {
+                    start.push(row.stock);
+                    end.push(row.fitted);
+                }
+            }
+            report.knees[key] = {stock_cm: start, fitted_cm: end};
+        }
+    }
+
+    function run() {
+        var report = {
+            schema: "daz-forge-g9-rig-review/1",
+            requested_morph: morphName,
+            status: "blocked",
+            phase: "preflight",
+            manual_review: [
+                "Check knee and elbow bends, shoulders, hips, hands and feet in representative poses.",
+                "Character-specific joint corrective morphs (JCMs) were not converted or generated.",
+                "Rig orientations and skin weights were not edited by this step."
+            ]
+        };
+        try {
+            requireState(morphName && Scene.getNumSelectedNodes() === 1,
+                         "Select only the Genesis 9 figure that owns the imported morph.");
+            fit(Scene.getPrimarySelection(), morphName, report);
+            report.status = "fitted";
+            report.phase = "complete";
+        } catch (error) {
+            report.message = error.message || String(error);
+            if (report.phase !== "preflight") report.status = "failed";
+        }
+        return report;
+    }
+
+    function writeReport(report) {
+        var scriptPath = getScriptFileName();
+        if (!scriptPath) return "";
+        var stem = scriptPath.replace(/\.dsa$/i, "") + "-review-" + Date.now();
+        var path = stem + ".json", i = 1;
+        while (new DzFile(path).exists()) path = stem + "-" + i++ + ".json";
+        var file = new DzFile(path), data = JSON.stringify(report, null, 2) + "\n";
+        if (!file.open(DzFile.WriteOnly)) return "";
+        try {
+            return file.write(data) > 0 ? path : "";
+        } finally {
+            file.close();
+        }
+    }
+
+    var report = run(), path = "";
+    try { path = writeReport(report); }
+    catch (error) { print(String(error)); }
+    print(JSON.stringify(report));
+    var footer = path ? "\n\nReview: " + path : "\n\nCould not write the review report. See the Daz Studio log.";
+    if (report.status === "fitted") {
+        MessageBox.information("Rig linked to the morph dial. Review posing and JCMs before saving. " +
+                               "Do not rely on Undo to remove the links; discard the test copy to abandon it." + footer,
+                               "Daz Forge: Fit G9 Rig", "&OK");
+    } else {
+        MessageBox.warning(report.message + footer, "Daz Forge: Rig Fit Stopped", "&OK");
+    }
+})()

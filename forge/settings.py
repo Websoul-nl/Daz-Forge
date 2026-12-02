@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from forge.character_conversion.daz_environment import DazConnection, merge_libraries
+
 
 @dataclass(frozen=True)
 class StoreSettings:
@@ -40,6 +42,14 @@ class AppSettings:
     default_daz_library: str = ""
     dim_downloads_folder: str = ""
     preserve_staging: bool = False
+    content_libraries: tuple[str, ...] = ()
+    daz_connection: DazConnection | None = None
+    prepared_uv_size: int = 2048
+
+    @property
+    def effective_libraries(self) -> tuple[str, ...]:
+        mapped = self.daz_connection.libraries if self.daz_connection else ()
+        return merge_libraries(mapped, self.content_libraries)
 
     @classmethod
     def defaults(cls) -> "AppSettings":
@@ -54,6 +64,14 @@ class AppSettings:
             store_id=str(store_raw.get("store_id", defaults.default_store.store_id)),
             dim_prefix=str(store_raw.get("dim_prefix", defaults.default_store.dim_prefix)),
         )
+        libraries = raw.get("content_libraries", ())
+        library_paths = [
+            path.strip() for path in libraries if isinstance(path, str) and path.strip()
+        ] if isinstance(libraries, (list, tuple)) else []
+        legacy_g9 = raw.get("g9_base_library")
+        if isinstance(legacy_g9, str) and legacy_g9.strip():
+            library_paths.append(legacy_g9.strip())
+        size = raw.get("prepared_uv_size", defaults.prepared_uv_size)
         return cls(
             default_store=default_store,
             next_product_number=int(raw.get("next_product_number", defaults.next_product_number)),
@@ -64,10 +82,14 @@ class AppSettings:
             default_daz_library=str(raw.get("default_daz_library", defaults.default_daz_library)),
             dim_downloads_folder=str(raw.get("dim_downloads_folder", defaults.dim_downloads_folder)),
             preserve_staging=bool(raw.get("preserve_staging", defaults.preserve_staging)),
+            content_libraries=merge_libraries(library_paths),
+            daz_connection=DazConnection.from_dict(raw.get("daz_connection")),
+            prepared_uv_size=size if type(size) is int and size in (2048, 4096) else defaults.prepared_uv_size,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        raw = {
+            "content_libraries": list(self.content_libraries),
             "default_daz_library": self.default_daz_library,
             "default_output_folder": self.default_output_folder,
             "default_staging_folder": self.default_staging_folder,
@@ -81,7 +103,12 @@ class AppSettings:
             "next_product_number": self.next_product_number,
             "ollama_base_url": self.ollama_base_url,
             "preserve_staging": self.preserve_staging,
+            "prepared_uv_size": self.prepared_uv_size,
         }
+        if self.daz_connection:
+            raw["daz_connection"] = asdict(self.daz_connection)
+            raw["daz_connection"]["libraries"] = list(self.daz_connection.libraries)
+        return raw
 
 
 def load_settings(path: Path) -> AppSettings:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import json
 import os
 import tempfile
@@ -9,9 +10,10 @@ import re
 import shutil
 from contextlib import ExitStack
 import xml.etree.ElementTree as ET
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from forge.analyzer.source import SourceFile, SourceScan, read_source_file
+from forge.packager.identity import DimPackageIdentity, dim_package_identity
 
 
 @dataclass(frozen=True)
@@ -27,7 +29,17 @@ def build_dim_package(
     scan: SourceScan,
     contract: dict,
     output_folder: Path,
+    *,
+    overwrite: bool = False,
+    identity: DimPackageIdentity | None = None,
 ) -> DimPackageResult:
+    """Build a DIM ZIP, replacing an existing package only with ``overwrite=True``.
+
+    A selected identity or an explicit product package_version uses shared DIM
+    identity rules. Unversioned callers retain their legacy naming and metadata.
+    """
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be a bool")
     if scan.hard_errors:
         raise ValueError("Cannot package incomplete source: " + "; ".join(scan.hard_errors))
     if scan.duplicates:
@@ -52,15 +64,27 @@ def build_dim_package(
             raise ValueError("DAZ base files are protected from DSX packaging: " + ", ".join(forbidden))
     product = contract.get("product", {})
     product_name = str(product.get("product_name") or Path(scan.source_path).stem)
-    package_code = _package_code(product)
-    token = _digits(str(product.get("product_token") or "1")) or "1"
-    token_padded = token.zfill(8)
+    if identity is None and "package_version" in product:
+        identity = dim_package_identity(product, product_name)
+    if identity is not None:
+        product = identity.metadata(product)
+        contract = {**contract, "product": product}
+        product_name = identity.product_name
+        package_stem = identity.package_stem
+        if not re.fullmatch(r"[A-Z0-9]{1,7}[0-9]{8}-[0-9]{2}_[A-Za-z0-9]+", package_stem):
+            raise ValueError("Invalid DIM package name for selected identity.")
+        support_content_path = identity.support_path
+    else:
+        token = _digits(str(product.get("product_token") or "1")) or "1"
+        package_stem = f"{_package_code(product)}{token.zfill(8)}-01_{_compact_product_name(product_name)}"
+        support_content_path = (
+            f"Runtime/Support/{_support_store_name(product)}_{token}_{_support_product_name(product_name)}.dsx"
+        )
     global_id = str(product.get("global_id") or "")
-    package_stem = f"{package_code}{token_padded}-01_{_compact_product_name(product_name)}"
-    support_store_name = _support_store_name(product)
-    output_folder.mkdir(parents=True, exist_ok=True)
     zip_path = output_folder / f"{package_stem}.zip"
-    support_content_path = f"Runtime/Support/{support_store_name}_{token}_{_support_product_name(product_name)}.dsx"
+    if not overwrite and os.path.lexists(zip_path):
+        raise FileExistsError(errno.EEXIST, "DIM package already exists", zip_path)
+    output_folder.mkdir(parents=True, exist_ok=True)
     support_archive_path = f"Content/{support_content_path}"
     support_script_content_path = PurePosixPath(support_content_path).with_suffix(".dsa").as_posix()
     support_script_archive_path = f"Content/{support_script_content_path}"
@@ -89,7 +113,7 @@ def build_dim_package(
     manifest_xml = _manifest_xml(global_id, installed_files)
     supplement_xml = _supplement_xml(product_name)
 
-    # Write to a sibling temporary file and replace the destination only after
+    # Write to a sibling temporary file and publish the destination only after
     # closing a valid ZIP. An interrupted build must not destroy an existing package.
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{zip_path.name}.", suffix=".tmp", dir=output_folder,
@@ -107,18 +131,29 @@ def build_dim_package(
                     archive.writestr(archive_path, file_payloads[archive_path])
                     continue
                 source_file = source_entries[archive_path]
-                with archive.open(archive_path, "w") as output:
-                    if source_zip is not None:
-                        with source_zip.open(source_file.source_path) as input_file:
+                member = ZipInfo(archive_path)
+                member.compress_type = ZIP_DEFLATED
+                if source_zip is not None:
+                    source_member = source_zip.getinfo(source_file.source_path)
+                    member.file_size = source_member.file_size
+                    with source_zip.open(source_member) as input_file, archive.open(member, "w") as output:
+                        shutil.copyfileobj(input_file, output)
+                else:
+                    location = (
+                        Path(source_file.source_path) if scan.source_kind == "dsx"
+                        else Path(scan.source_path) / source_file.source_path
+                    )
+                    with location.open("rb") as input_file:
+                        member.file_size = os.fstat(input_file.fileno()).st_size
+                        with archive.open(member, "w") as output:
                             shutil.copyfileobj(input_file, output)
-                    else:
-                        location = (
-                            Path(source_file.source_path) if scan.source_kind == "dsx"
-                            else Path(scan.source_path) / source_file.source_path
-                        )
-                        with location.open("rb") as input_file:
-                            shutil.copyfileobj(input_file, output)
-        os.replace(temporary_path, zip_path)
+        if overwrite:
+            os.replace(temporary_path, zip_path)
+        elif os.name == "nt":
+            # Windows rename fails if the destination appeared during the build.
+            os.rename(temporary_path, zip_path)
+        else:
+            os.link(temporary_path, zip_path)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -152,6 +187,7 @@ def _validate_content_path(content_path: str) -> None:
 
 
 def _support_xml(contract: dict, support_content_path: str, support_asset_paths: tuple[str, ...]) -> str:
+    # DSX contains literal paths, not DSON URLs. ElementTree handles XML escaping.
     product = contract.get("product", {})
     root = ET.Element("ContentDBInstall", {"VERSION": "1.0"})
     products = ET.SubElement(root, "Products")
@@ -159,6 +195,8 @@ def _support_xml(contract: dict, support_content_path: str, support_asset_paths:
     _child(product_element, "StoreID", str(product.get("store_id") or product.get("store_display_name") or ""))
     _child(product_element, "GlobalID", str(product.get("global_id") or ""))
     _child(product_element, "ProductToken", str(product.get("product_token") or ""))
+    if vendor := product.get("vendor"):
+        _child(product_element, "Vendor", str(vendor))
     artists_element = ET.SubElement(product_element, "Artists")
     for artist in product.get("artists", []):
         if str(artist):
@@ -170,6 +208,8 @@ def _support_xml(contract: dict, support_content_path: str, support_asset_paths:
             continue
         asset = ET.SubElement(assets_element, "Asset", {"VALUE": f"/{row.get('path', '')}"})
         _child(asset, "ContentType", str(final.get("content_type", "")))
+        if audience := final.get("audience"):
+            _child(asset, "Audience", str(audience))
         categories = ET.SubElement(asset, "Categories")
         for category in _values(final.get("categories", [])):
             _child(categories, "Category", category)
@@ -178,6 +218,10 @@ def _support_xml(contract: dict, support_content_path: str, support_asset_paths:
         compatibilities = ET.SubElement(asset, "Compatibilities")
         for compatibility in _values(final.get("compatibilities", [])):
             _child(compatibilities, "Compatibility", compatibility)
+        if userwords := _values(final.get("userwords") or ()):
+            words = ET.SubElement(asset, "Userwords")
+            for word in userwords:
+                _child(words, "Userword", word)
     support_assets_element = ET.SubElement(product_element, "SupportAssets", {"VALUE": f"/{support_content_path}"})
     for content_path in support_asset_paths:
         _child(support_assets_element, "SupportAsset", f"/{content_path}")

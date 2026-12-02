@@ -11,10 +11,50 @@ from forge.pose_converter.duf import load_duf, save_duf
 from forge.pose_converter.product import build_converted_pose_dim_package, convert_pose_product
 
 
-SAMPLES = Path(os.environ.get("DAZ_FORGE_SAMPLES", Path(__file__).resolve().parents[1] / ".codex-local" / "dim-samples"))
-ROAD_TRIP_ZIP = SAMPLES / "IM00083577-01_RoadTripPosesforGenesis8Female.zip"
 ROAD_TRIP_G8_PATH = "Content/People/Genesis 8 Female/Poses/Road Trip Poses for Genesis 8 Female/Road Trip 01.duf"
-ROAD_TRIP_G9_PATH = SAMPLES / "Road Trip 01 G9.duf"
+MOTHER_SITTING = Path(__file__).with_name("fixtures") / "mother-sitting-g8f.duf"
+SOURCE_POSE = Path("Content/People/Genesis 8 Female/Poses/Test Poses/Mother Sitting.duf")
+CONVERTED_POSE = Path("Content/People/Genesis 9/Poses/Test Poses/Mother Sitting.duf")
+
+
+def _private_pose_sample(filename: str) -> Path:
+    directory = os.environ.get("DAZ_FORGE_SAMPLES", "").strip()
+    if not directory:
+        pytest.skip("Set DAZ_FORGE_SAMPLES to run private pose regression tests")
+    sample = Path(directory).expanduser() / filename
+    if not sample.is_file():
+        pytest.skip(f"Missing private pose sample: {filename}")
+    return sample
+
+
+@pytest.fixture(scope="module")
+def road_trip_zip() -> Path:
+    return _private_pose_sample("IM00083577-01_RoadTripPosesforGenesis8Female.zip")
+
+
+@pytest.fixture(scope="module")
+def road_trip_g9() -> Path:
+    return _private_pose_sample("Road Trip 01 G9.duf")
+
+
+@pytest.fixture
+def pose_product(tmp_path: Path) -> tuple[Path, Path]:
+    folder = tmp_path / "source"
+    pose = load_duf(MOTHER_SITTING)
+    destination = folder / SOURCE_POSE
+    save_duf(pose, destination, compressed=True)
+    write_file(destination.with_suffix(".duf.png"), b"pose thumbnail")
+    write_file(destination.with_suffix(".tip.png"), b"pose tip")
+    support = folder / "Content/Runtime/Support/Fixture_Test_Poses.dsx"
+    write_text(support, '<ContentDBInstall VERSION="1.0"><Products>'
+                        '<Product VALUE="Test Poses"/></Products></ContentDBInstall>')
+    write_file(support.with_suffix(".jpg"), b"fixture product image")
+    archive_path = tmp_path / "test-poses.zip"
+    with ZipFile(archive_path, "w") as archive:
+        for path in sorted(folder.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(folder).as_posix())
+    return folder, archive_path
 
 
 def test_load_and_save_plain_and_gzip_duf_round_trip(tmp_path: Path) -> None:
@@ -72,10 +112,9 @@ def test_convert_g9_pose_to_g8_inverts_representative_channels() -> None:
     assert "Genesis%208%20Female" in result.pose["asset_info"]["id"]
 
 
-def test_convert_road_trip_01_matches_key_g9_calibration_values() -> None:
-    _require_road_trip_samples()
-    source = _load_road_trip_g8_pose()
-    calibration = load_duf(ROAD_TRIP_G9_PATH)
+def test_convert_road_trip_01_matches_key_g9_calibration_values(road_trip_zip: Path, road_trip_g9: Path) -> None:
+    source = _load_road_trip_g8_pose(road_trip_zip)
+    calibration = load_duf(road_trip_g9)
 
     result = convert_g8f_pose_to_g9(source)
     converted = _meaningful_animation_map(result.pose)
@@ -104,18 +143,18 @@ def test_convert_road_trip_01_matches_key_g9_calibration_values() -> None:
         assert converted[key] == pytest.approx(value, abs=0.00001)
 
 
-def test_convert_road_trip_01_writes_lean_pose_without_default_clutter() -> None:
-    _require_road_trip_samples()
-    result = convert_g8f_pose_to_g9(_load_road_trip_g8_pose())
-    animations = result.pose["scene"]["animations"]
+def test_convert_mother_sitting_maps_only_supported_channels() -> None:
+    result = convert_g8f_pose_to_g9(load_duf(MOTHER_SITTING))
 
-    assert len(animations) < 150
-    assert result.converted_channels >= 90
-    assert not any(
-        animation["url"].endswith(":?scale/x/value") and animation["keys"] == [[0, 1]]
-        for animation in animations
-    )
-    assert "lSmallToe4_2" in result.unmapped_bones
+    assert _meaningful_animation_map(result.pose) == {
+        ("hip", "translation", "y"): -34.69854,
+        ("l_shin", "rotation", "x"): 100,
+        ("r_thigh", "rotation", "x"): -96,
+        ("l_forearm", "rotation", "y"): -56.68421,
+        ("spine1", "rotation", "x"): 20,
+    }
+    assert len(result.pose["scene"]["animations"]) == result.converted_channels == 5
+    assert result.unmapped_bones == ("lSmallToe4_2",)
 
 
 def test_convert_preserves_root_selection_transforms() -> None:
@@ -142,61 +181,38 @@ def test_convert_preserves_root_selection_transforms() -> None:
     assert converted[("hip", "translation", "y")] == pytest.approx(-22.21478)
 
 
-def test_convert_pose_product_zip_writes_g9_output_folder_and_report(tmp_path: Path) -> None:
-    _require_road_trip_samples()
+def test_convert_pose_product_zip_writes_g9_output_folder_and_report(tmp_path: Path, pose_product) -> None:
     output_dir = tmp_path / "converted"
+    _, archive = pose_product
 
-    report = convert_pose_product(ROAD_TRIP_ZIP, output_dir)
+    report = convert_pose_product(archive, output_dir)
 
-    converted_pose = (
-        output_dir
-        / "Content"
-        / "People"
-        / "Genesis 9"
-        / "Poses"
-        / "Road Trip Poses for Genesis 9"
-        / "Road Trip 01.duf"
-    )
-    converted_thumbnail = converted_pose.with_suffix(".duf.png")
-    converted_tip = converted_pose.with_name("Road Trip 01.tip.png")
+    converted_pose = output_dir / CONVERTED_POSE
     report_path = output_dir / "pose_conversion_report.json"
 
-    assert report.converted_count == 24
+    assert report.converted_count == 1
     assert report.skipped_count == 0
     assert converted_pose.exists()
-    assert converted_thumbnail.exists()
-    assert converted_tip.exists()
+    assert converted_pose.with_suffix(".duf.png").read_bytes() == b"pose thumbnail"
+    assert converted_pose.with_suffix(".tip.png").read_bytes() == b"pose tip"
     assert report_path.exists()
     assert load_duf(converted_pose)["asset_info"]["type"] == "preset_pose"
     assert "Genesis%209" in load_duf(converted_pose)["asset_info"]["id"]
 
     report_payload = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report_payload["converted_count"] == 24
-    assert report_payload["outputs"][0]["source_path"].endswith("Road Trip 01.duf")
-    assert "People/Genesis 9/Poses/Road Trip Poses for Genesis 9/Road Trip 01.duf" in {
-        item["output_path"] for item in report_payload["outputs"]
-    }
+    assert report_payload["converted_count"] == 1
+    assert report_payload["outputs"][0]["source_path"] == SOURCE_POSE.as_posix().removeprefix("Content/")
+    assert report_payload["outputs"][0]["output_path"] == CONVERTED_POSE.as_posix().removeprefix("Content/")
 
 
-def test_convert_pose_product_folder_source(tmp_path: Path) -> None:
-    _require_road_trip_samples()
-    source_dir = tmp_path / "source"
+def test_convert_pose_product_folder_source(tmp_path: Path, pose_product) -> None:
+    source_dir, _ = pose_product
     output_dir = tmp_path / "converted"
-    with ZipFile(ROAD_TRIP_ZIP) as archive:
-        archive.extractall(source_dir)
 
     report = convert_pose_product(source_dir, output_dir)
 
-    assert report.converted_count == 24
-    assert (
-        output_dir
-        / "Content"
-        / "People"
-        / "Genesis 9"
-        / "Poses"
-        / "Road Trip Poses for Genesis 9"
-        / "Road Trip 24.duf"
-    ).exists()
+    assert report.converted_count == 1
+    assert (output_dir / CONVERTED_POSE).is_file()
 
 
 def test_convert_g9_product_writes_female_male_and_merged_targets(tmp_path: Path) -> None:
@@ -253,15 +269,15 @@ def test_convert_g8_male_and_female_inputs_land_in_g9_with_collision_suffixes(tm
     assert (output_dir / "Content" / "People" / "Genesis 9" / "Poses" / "Carry" / "Carry 01_M.duf.png").read_bytes() == b"male-thumbnail"
 
 
-def test_build_converted_pose_dim_package_writes_dim_zip(tmp_path: Path) -> None:
-    _require_road_trip_samples()
+def test_build_converted_pose_dim_package_writes_dim_zip(tmp_path: Path, pose_product) -> None:
     output_dir = tmp_path / "packages"
+    _, archive_path = pose_product
 
     result = build_converted_pose_dim_package(
-        ROAD_TRIP_ZIP,
+        archive_path,
         output_dir,
         metadata={
-            "product_name": "Road Trip Poses for Genesis 9",
+            "product_name": "Test Poses for Genesis 9",
             "store_display_name": "Websoul",
             "store_id": "WEBSOUL",
             "store_prefix": "WEB",
@@ -272,41 +288,29 @@ def test_build_converted_pose_dim_package_writes_dim_zip(tmp_path: Path) -> None
         },
     )
 
-    assert result.conversion_report.converted_count == 24
-    assert result.package.zip_path.name == "WEB90000001-01_RoadTripPosesforGenesis9.zip"
-    assert result.package.report_path.exists()
-    assert result.converted_folder.exists()
+    assert result.conversion_report.converted_count == 1
+    assert result.package.zip_path.name == "WEB90000001-01_TestPosesforGenesis9.zip"
+    assert (result.converted_folder / "pose_conversion_report.json").is_file()
 
     with ZipFile(result.package.zip_path) as archive:
         names = set(archive.namelist())
-        converted_pose = (
-            "Content/People/Genesis 9/Poses/"
-            "Road Trip Poses for Genesis 9/Road Trip 01.duf"
-        )
+        converted_pose = CONVERTED_POSE.as_posix()
+        support_stem = "Content/Runtime/Support/WEBSOUL_90000001_Test_Poses_for_Genesis_9"
         assert "Manifest.dsx" in names
         assert "Supplement.dsx" in names
         assert converted_pose in names
-        assert (
-            "Content/People/Genesis 8 Female/Poses/"
-            "Road Trip Poses for Genesis 8 Female/Road Trip 01.duf"
-        ) not in names
-        assert "Content/Runtime/Support/WEBSOUL_90000001_Road_Trip_Poses_for_Genesis_9.dsx" in names
-        assert "Content/Runtime/Support/WEBSOUL_90000001_Road_Trip_Poses_for_Genesis_9.dsa" in names
-        assert "Content/Runtime/Support/WEBSOUL_90000001_Road_Trip_Poses_for_Genesis_9.jpg" in names
-
-        support = archive.read(
-            "Content/Runtime/Support/WEBSOUL_90000001_Road_Trip_Poses_for_Genesis_9.dsx"
-        ).decode("utf-8")
-        support_script = archive.read(
-            "Content/Runtime/Support/WEBSOUL_90000001_Road_Trip_Poses_for_Genesis_9.dsa"
-        ).decode("utf-8")
-        assert '<Product VALUE="Road Trip Poses for Genesis 9">' in support
+        assert SOURCE_POSE.as_posix() not in names
+        assert archive.read(f"{support_stem}.jpg") == b"fixture product image"
+        support = archive.read(f"{support_stem}.dsx").decode("utf-8")
+        support_script = archive.read(f"{support_stem}.dsa").decode("utf-8")
+        assert '<Product VALUE="Test Poses for Genesis 9">' in support
         assert f'<Asset VALUE="/{converted_pose.removeprefix("Content/")}">' in support
         assert '<ContentType VALUE="Preset/Pose"/>' in support
         assert '<Compatibility VALUE="/Genesis 9/Base"/>' in support
-        assert '<SupportAssets VALUE="/Runtime/Support/WEBSOUL_90000001_Road_Trip_Poses_for_Genesis_9.dsx">' in support
+        relative_support = support_stem.removeprefix("Content/")
+        assert f'<SupportAssets VALUE="/{relative_support}.dsx">' in support
         assert f'<SupportAsset VALUE="/{converted_pose.removeprefix("Content/")}"/>' in support
-        assert '<SupportAsset VALUE="/Runtime/Support/WEBSOUL_90000001_Road_Trip_Poses_for_Genesis_9.jpg"/>' in support
+        assert f'<SupportAsset VALUE="/{relative_support}.jpg"/>' in support
         assert "queueDBMetaFile" in support_script
 
 
@@ -390,11 +394,6 @@ def test_build_converted_pose_dim_package_copies_artists_from_source_support(tmp
 
     assert '<Artist VALUE="FenixPhoenix"/>' in support
     assert '<Artist VALUE="Daz Originals"/>' in support
-
-
-def _require_road_trip_samples() -> None:
-    if not ROAD_TRIP_ZIP.exists() or not ROAD_TRIP_G9_PATH.exists():
-        pytest.skip("Road Trip pose converter calibration samples are local-only")
 
 
 def _installed_pose_product(tmp_path: Path, figure: str = "Genesis 8 Female") -> tuple[Path, Path]:
@@ -490,8 +489,8 @@ def test_dsx_pose_conversion_skips_non_pose_presets_in_pose_folders(tmp_path: Pa
         convert_pose_product(dsx, tmp_path / "converted")
 
 
-def _load_road_trip_g8_pose() -> dict:
-    with ZipFile(ROAD_TRIP_ZIP) as archive:
+def _load_road_trip_g8_pose(road_trip_zip: Path) -> dict:
+    with ZipFile(road_trip_zip) as archive:
         raw = archive.read(ROAD_TRIP_G8_PATH)
     if raw[:2] == b"\x1f\x8b":
         raw = gzip.decompress(raw)

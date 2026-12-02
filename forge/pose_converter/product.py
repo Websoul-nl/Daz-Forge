@@ -1,21 +1,25 @@
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import asdict, dataclass, field, replace
+from itertools import count
 import json
-from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-from urllib.parse import quote
+import stat
+from urllib.parse import quote, unquote
 from uuid import uuid4
 from zipfile import ZipFile, is_zipfile
+from zlib import error as DecompressionError
 
 from forge.analyzer.inference import infer_metadata
 from forge.analyzer.inventory import classify_inventory
 from forge.analyzer.review_contract import build_review_contract, contract_to_dict
-from forge.analyzer.source import read_source_file, scan_source
-from forge.analyzer.support import SupportMetadata, SupportParseError, parse_support_metadata
+from forge.analyzer.source import SourceScan, UnsafeArchivePathError, read_source_file, scan_source
+from forge.analyzer.support import SupportAssetHint, SupportMetadata, SupportParseError, parse_support_metadata
 from forge.packager.dim import DimPackageResult, build_dim_package
-from forge.pose_converter.converter import PoseConversionPreset, convert_pose
+from forge.pose_converter.converter import PoseConversionPreset, convert_pose, rewrite_generation
 from forge.pose_converter.duf import loads_duf, save_duf
 
 
@@ -37,6 +41,7 @@ class PoseProductReport:
     outputs: tuple[PoseProductOutput, ...]
     skipped_files: tuple[str, ...]
     copied_images: tuple[str, ...]
+    skip_reasons: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -66,17 +71,29 @@ def build_converted_pose_dim_package(
     *,
     metadata: dict | None = None,
     preset: PoseConversionPreset = PoseConversionPreset.G8_TO_G9,
+    source_scan: SourceScan | None = None,
 ) -> ConvertedPoseDimPackageResult:
     source = Path(source)
     output_dir = Path(output_dir)
+    source_files = _read_source_files(source, source_scan)
     converted_folder = _converted_staging_folder(source, output_dir)
     _reset_converted_folder(converted_folder, output_dir)
 
-    conversion_report = convert_pose_product(source, converted_folder, preset=preset)
+    conversion_report = _convert_pose_product(source, converted_folder, source_files, preset, source_scan)
     package_metadata = dict(metadata or {})
-    source_metadata = _source_support_metadata(source)
-    if not package_metadata.get("product_image"):
-        copied_support_image = _copy_source_support_image(source, converted_folder)
+    if source_scan is not None:
+        source_metadata = source_scan.support_metadata
+        image = (_selected_scan_image(source_scan, source_files, str(package_metadata.get("product_image") or ""))
+                 if "product_image" not in package_metadata or package_metadata["product_image"] else None)
+        if image is not None:
+            extension = PurePosixPath(image.content_path).suffix.lower()
+            image_path = _output_path(converted_folder, f"product_image{extension}")
+            image_path.write_bytes(image.data)
+            package_metadata["product_image"] = str(image_path)
+    else:
+        source_metadata = _source_support_metadata(source, source_files)
+    if source_scan is None and not package_metadata.get("product_image"):
+        copied_support_image = _copy_source_support_image(source_files, converted_folder)
         if copied_support_image:
             package_metadata["product_image"] = copied_support_image
     scan = scan_source(converted_folder)
@@ -84,6 +101,7 @@ def build_converted_pose_dim_package(
     inference = infer_metadata(scan, inventory)
     contract = contract_to_dict(build_review_contract(scan, inventory, inference))
     contract["product"].update(_package_metadata(source, conversion_report, package_metadata, source_metadata))
+    _update_pose_rows(contract, conversion_report, source_scan.declared_hints if source_scan is not None else ())
     package = build_dim_package(scan, contract, output_dir)
 
     return ConvertedPoseDimPackageResult(
@@ -98,40 +116,66 @@ def convert_pose_product(
     output_dir: Path,
     *,
     preset: PoseConversionPreset = PoseConversionPreset.G8_TO_G9,
+    source_scan: SourceScan | None = None,
 ) -> PoseProductReport:
     source = Path(source)
     output_dir = Path(output_dir)
-    source_files = _read_source_files(source)
+    return _convert_pose_product(source, output_dir, _read_source_files(source, source_scan), preset, source_scan)
+
+
+def _convert_pose_product(
+    source: Path,
+    output_dir: Path,
+    source_files: list[_SourceFile],
+    preset: PoseConversionPreset,
+    source_scan: SourceScan | None,
+) -> PoseProductReport:
     files_by_path = {item.content_path: item for item in source_files}
+    path_counts = Counter(path.casefold() for path in files_by_path)
+    unique_folded_paths = {
+        path.casefold(): item for path, item in files_by_path.items() if path_counts[path.casefold()] == 1
+    }
+    report_path = _output_path(output_dir, "pose_conversion_report.json")
+    require_pose_type = source_scan is not None or source.suffix.lower() == ".dsx"
 
     outputs: list[PoseProductOutput] = []
-    skipped_files: list[str] = []
+    skip_reasons: dict[str, str] = {}
     copied_images: list[str] = []
 
     for target in _conversion_targets(source_files, preset):
         source_file = target.source_file
+        if source_file.content_path in skip_reasons:
+            continue
 
         try:
             pose = loads_duf(source_file.data)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            skipped_files.append(source_file.content_path)
+        except (OSError, EOFError, DecompressionError, UnicodeDecodeError, json.JSONDecodeError):
+            skip_reasons[source_file.content_path] = "Unreadable DUF"
             continue
 
-        if source.suffix.lower() == ".dsx" and pose.get("asset_info", {}).get("type") != "preset_pose":
-            skipped_files.append(source_file.content_path)
+        if not isinstance(pose, dict) or not all(isinstance(pose.get(key, {}), dict) for key in ("scene", "asset_info")):
+            skip_reasons[source_file.content_path] = "Invalid DUF document"
+            continue
+
+        if require_pose_type and pose.get("asset_info", {}).get("type") != "preset_pose":
+            skip_reasons[source_file.content_path] = "Not a pose preset"
             continue
 
         result = convert_pose(pose, target.preset)
+        if not result.converted_channels:
+            skip_reasons[source_file.content_path] = "No mapped channels with usable keys"
+            continue
+
         output_content_path = target.output_content_path
         _set_asset_id(result.pose, output_content_path)
-        output_file = output_dir / "Content" / Path(output_content_path)
+        output_file = _output_path(output_dir, f"Content/{output_content_path}")
         save_duf(result.pose, output_file, compressed=True)
 
         for image_source, image_output in _thumbnail_pairs(source_file.content_path, output_content_path):
-            source_image = files_by_path.get(image_source)
+            source_image = files_by_path.get(image_source) or unique_folded_paths.get(image_source.casefold())
             if source_image is None:
                 continue
-            image_file = output_dir / "Content" / Path(image_output)
+            image_file = _output_path(output_dir, f"Content/{image_output}")
             image_file.parent.mkdir(parents=True, exist_ok=True)
             image_file.write_bytes(source_image.data)
             copied_images.append(image_output)
@@ -146,19 +190,20 @@ def convert_pose_product(
             )
         )
 
-    if not outputs:
-        raise ValueError(f"No convertible pose files found for {preset.label} in {source}")
-
     report = PoseProductReport(
         source=str(source),
         output_dir=str(output_dir),
         converted_count=len(outputs),
-        skipped_count=len(skipped_files),
+        skipped_count=len(skip_reasons),
         outputs=tuple(outputs),
-        skipped_files=tuple(skipped_files),
+        skipped_files=tuple(skip_reasons),
         copied_images=tuple(copied_images),
+        skip_reasons=skip_reasons,
     )
-    _write_report(report, output_dir / "pose_conversion_report.json")
+    if outputs or skip_reasons:
+        _write_report(report, report_path)
+    if not outputs:
+        raise ValueError(f"No convertible pose files found for {preset.label} in {source}")
     return report
 
 
@@ -167,29 +212,38 @@ def _conversion_targets(
     preset: PoseConversionPreset,
 ) -> list[_ConversionTarget]:
     targets: list[_ConversionTarget] = []
-    for source_file in sorted(source_files, key=lambda item: item.content_path.lower()):
+    for source_file in sorted(source_files, key=lambda item: (item.content_path.casefold(), item.content_path)):
         targets.extend(_targets_for_source(source_file, preset))
-    if preset != PoseConversionPreset.G8_TO_G9:
-        return targets
 
-    grouped: dict[str, list[_ConversionTarget]] = {}
-    for target in targets:
-        grouped.setdefault(target.output_content_path.lower(), []).append(target)
-    resolved: list[_ConversionTarget] = []
-    for target in targets:
-        collisions = grouped[target.output_content_path.lower()]
-        if len(collisions) <= 1:
-            resolved.append(target)
-            continue
-        resolved.append(
-            _ConversionTarget(
-                source_file=target.source_file,
-                output_content_path=_suffix_pose_path(target.output_content_path, target.suffix),
-                preset=target.preset,
-                suffix=target.suffix,
-            )
-        )
+    counts = Counter(target.output_content_path.casefold() for target in targets)
+    directories = {
+        parent.as_posix().casefold()
+        for target in targets
+        for parent in PurePosixPath(target.output_content_path).parents
+    }
+    used = set(directories)
+    resolved = targets.copy()
+    # Give unsuffixed names first claim so a generated suffix cannot take over
+    # a real pose name. Reserve companion image names with their pose.
+    indices = sorted(range(len(targets)), key=lambda index: counts[targets[index].output_content_path.casefold()] > 1)
+    for index in indices:
+        target = targets[index]
+        preferred = target.output_content_path
+        if target.suffix and counts[preferred.casefold()] > 1:
+            preferred = _suffix_pose_path(preferred, target.suffix)
+        path = preferred
+        for number in count(2):
+            keys = _output_bundle_keys(path)
+            if used.isdisjoint(keys):
+                break
+            path = _suffix_pose_path(preferred, f"_{number}")
+        used.update(keys)
+        resolved[index] = replace(target, output_content_path=path)
     return resolved
+
+
+def _output_bundle_keys(path: str) -> set[str]:
+    return {path.casefold(), *(output.casefold() for _, output in _thumbnail_pairs(path, path))}
 
 
 def _targets_for_source(source_file: _SourceFile, preset: PoseConversionPreset) -> tuple[_ConversionTarget, ...]:
@@ -201,7 +255,7 @@ def _targets_for_source(source_file: _SourceFile, preset: PoseConversionPreset) 
         return (
             _ConversionTarget(
                 source_file=source_file,
-                output_content_path=_to_g9_content_path(path),
+                output_content_path=rewrite_generation(path, preset),
                 preset=PoseConversionPreset.G8_TO_G9,
                 suffix=f"_{g8_variant}",
             ),
@@ -209,27 +263,18 @@ def _targets_for_source(source_file: _SourceFile, preset: PoseConversionPreset) 
     if not _is_g9_pose_path(path):
         return ()
     if preset == PoseConversionPreset.G9_TO_G8_BOTH:
-        return (
-            _ConversionTarget(source_file, _to_g8_content_path(path, "Female"), PoseConversionPreset.G9_TO_G8_FEMALE),
-            _ConversionTarget(source_file, _to_g8_content_path(path, "Male"), PoseConversionPreset.G9_TO_G8_MALE),
+        return tuple(
+            _ConversionTarget(source_file, rewrite_generation(path, variant), variant)
+            for variant in (PoseConversionPreset.G9_TO_G8_FEMALE, PoseConversionPreset.G9_TO_G8_MALE)
         )
-    return (
-        _ConversionTarget(
-            source_file=source_file,
-            output_content_path=_to_g8_content_path(path, _g8_target_variant(preset)),
-            preset=preset,
-        ),
-    )
+    return (_ConversionTarget(source_file, rewrite_generation(path, preset), preset),)
 
 
-def _read_source_files(source: Path) -> list[_SourceFile]:
+def _read_source_files(source: Path, source_scan: SourceScan | None) -> list[_SourceFile]:
+    if source_scan is not None:
+        return _read_scan_files(source_scan)
     if source.is_file() and source.suffix.lower() == ".dsx":
-        scan = scan_source(source)
-        if scan.hard_errors:
-            raise ValueError("Cannot convert incomplete source: " + "; ".join(scan.hard_errors))
-        if scan.duplicates:
-            raise ValueError("Cannot convert source with duplicate content paths")
-        return [_SourceFile(item.content_path, read_source_file(scan, item)) for item in scan.files]
+        return _read_scan_files(scan_source(source))
     if source.is_file() and is_zipfile(source):
         return _read_zip_source(source)
     if source.is_dir():
@@ -237,8 +282,81 @@ def _read_source_files(source: Path) -> list[_SourceFile]:
     raise ValueError(f"Source must be a zip file, folder or product DSX file: {source}")
 
 
-def _copy_source_support_image(source: Path, converted_folder: Path) -> str:
-    source_files = _read_source_files(source)
+def _read_scan_files(scan: SourceScan) -> list[_SourceFile]:
+    if scan.hard_errors:
+        raise ValueError("Cannot convert incomplete source: " + "; ".join(scan.hard_errors))
+    if scan.duplicates:
+        raise ValueError("Cannot convert source with duplicate content paths")
+    for item in scan.files:
+        _validate_relative_path(item.content_path)
+    if scan.source_kind == "zip":
+        with ZipFile(scan.source_path) as archive:
+            return [_SourceFile(item.content_path, archive.read(item.source_path)) for item in scan.files]
+    return [_SourceFile(item.content_path, read_source_file(scan, item)) for item in scan.files]
+
+
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
+
+
+def _selected_scan_image(scan: SourceScan, files: list[_SourceFile], requested: str) -> _SourceFile | None:
+    images = {
+        item.content_path.casefold(): item
+        for item in files
+        if PurePosixPath(item.content_path).suffix.lower() in _IMAGE_SUFFIXES
+    }
+    if requested:
+        if Path(requested).is_absolute() and Path(requested).is_file():
+            return None  # The DIM packager accepts an explicit absolute image path.
+        return images.get(_content_key(requested)) or images.get(_content_key(unquote(requested)))
+
+    selected_dsx = Path(scan.source_path)
+    content_root = Path(scan.content_root)
+    if selected_dsx.is_relative_to(content_root):
+        image = _matching_support_image(PurePosixPath(selected_dsx.relative_to(content_root).as_posix()), images)
+        if image is not None:
+            return image
+    if scan.support_metadata is not None:
+        for reference in scan.support_metadata.support_assets:
+            if image := images.get(_content_key(reference)) or images.get(_content_key(unquote(reference))):
+                return image
+    return None
+
+
+def _content_key(path: str) -> str:
+    key = path.replace("\\", "/").lstrip("/").casefold()
+    return key.removeprefix("content/")
+
+
+def _update_pose_rows(
+    contract: dict, report: PoseProductReport, declared_hints: tuple[tuple[str, SupportAssetHint], ...]
+) -> None:
+    hints = {_content_key(path): hint for path, hint in declared_hints}
+    source_paths = {_content_key(output.output_path): output.source_path for output in report.outputs}
+    compatibilities = {
+        "genesis 9": ("/Genesis 9/Base",),
+        "genesis 8 female": ("/Genesis 8/Female", "/Genesis 8.1/Female"),
+        "genesis 8 male": ("/Genesis 8/Male", "/Genesis 8.1/Male"),
+        "genesis 8": ("/Genesis 8/Female", "/Genesis 8/Male"),
+    }
+    for row in contract["rows"]:
+        path = _content_key(row["path"])
+        if path not in source_paths:
+            continue
+        final = row["final"]
+        parts = path.split("/")
+        for parent, figure, group in zip(parts, parts[1:], parts[2:]):
+            if parent == "people" and group == "poses" and figure in compatibilities:
+                final["compatibility_base"] = ""
+                final["compatibilities"] = list(compatibilities[figure])
+                break
+        if hint := hints.get(_content_key(source_paths[path])):
+            if hint.categories:
+                final["categories"] = list(hint.categories)
+            final["audience"] = hint.audience
+            final["userwords"] = list(hint.userwords)
+
+
+def _copy_source_support_image(source_files: list[_SourceFile], converted_folder: Path) -> str:
     files_by_lower_path = {item.content_path.lower(): item for item in source_files}
     for source_file in sorted(source_files, key=lambda item: item.content_path.lower()):
         path = PurePosixPath(source_file.content_path)
@@ -249,17 +367,17 @@ def _copy_source_support_image(source: Path, converted_folder: Path) -> str:
         image = _matching_support_image(path, files_by_lower_path)
         if image is None:
             continue
-        output_path = converted_folder / "Content" / Path(image.content_path)
+        output_path = _output_path(converted_folder, f"Content/{image.content_path}")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(image.data)
         return image.content_path
     return ""
 
 
-def _source_support_metadata(source: Path) -> SupportMetadata | None:
+def _source_support_metadata(source: Path, source_files: list[_SourceFile]) -> SupportMetadata | None:
     if source.is_file() and source.suffix.lower() == ".dsx":
         return parse_support_metadata(source.read_bytes())
-    for source_file in sorted(_read_source_files(source), key=lambda item: item.content_path.lower()):
+    for source_file in sorted(source_files, key=lambda item: item.content_path.lower()):
         path = PurePosixPath(source_file.content_path)
         if len(path.parts) < 3 or path.parts[0].lower() != "runtime" or path.parts[1].lower() != "support":
             continue
@@ -277,7 +395,7 @@ def _matching_support_image(
     files_by_lower_path: dict[str, _SourceFile],
 ) -> _SourceFile | None:
     stem = support_path.with_suffix("").as_posix()
-    for suffix in (".jpg", ".jpeg", ".png"):
+    for suffix in _IMAGE_SUFFIXES:
         image = files_by_lower_path.get(f"{stem}{suffix}".lower())
         if image is not None:
             return image
@@ -289,10 +407,7 @@ def _converted_staging_folder(source: Path, output_dir: Path) -> Path:
 
 
 def _reset_converted_folder(converted_folder: Path, output_dir: Path) -> None:
-    staging_root = (output_dir / "_pose_converter_staging").resolve()
-    resolved = converted_folder.resolve()
-    if staging_root != resolved and staging_root not in resolved.parents:
-        raise ValueError(f"Refusing to reset folder outside pose converter staging: {converted_folder}")
+    _output_path(output_dir, f"_pose_converter_staging/{converted_folder.name}")
     if converted_folder.exists():
         shutil.rmtree(converted_folder)
     converted_folder.mkdir(parents=True, exist_ok=True)
@@ -306,11 +421,11 @@ def _package_metadata(
 ) -> dict:
     product_name = str(metadata.get("product_name") or _converted_product_name(source, report))
     artists = _metadata_list(metadata.get("artists"))
-    if not artists and source_metadata is not None:
+    if "artists" not in metadata and source_metadata is not None:
         artists = list(source_metadata.artists)
     primary_artist = str(metadata.get("primary_artist") or (artists[0] if artists else ""))
     store_display_name = str(metadata.get("store_display_name") or "")
-    store_id = str(metadata.get("store_id") or store_display_name)
+    store_id = str(metadata.get("store_id") or store_display_name or (source_metadata.store_id if source_metadata else ""))
     return {
         "product_name": product_name,
         "store_display_name": store_display_name,
@@ -320,6 +435,7 @@ def _package_metadata(
         "product_token": str(metadata.get("product_token") or "1"),
         "global_id": str(metadata.get("global_id") or uuid4()),
         "artists": artists,
+        "vendor": str(metadata.get("vendor", source_metadata.vendor if source_metadata else "")),
         "primary_artist": primary_artist,
         "product_image": str(metadata.get("product_image") or ""),
     }
@@ -372,76 +488,73 @@ def _is_g9_pose_path(path: str) -> bool:
 
 
 def _read_zip_source(source: Path) -> list[_SourceFile]:
-    files = []
     with ZipFile(source) as archive:
+        members = {}
         for info in archive.infolist():
-            if info.is_dir():
+            name = info.orig_filename.replace("\\", "/")
+            directory = name.endswith("/")
+            try:
+                _validate_relative_path(name[:-1] if directory else name)
+            except ValueError as exc:
+                raise UnsafeArchivePathError(f"Unsafe archive member path: {info.orig_filename!r}") from exc
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise UnsafeArchivePathError(f"Archive contains a symbolic-link entry: {info.orig_filename!r}")
+            if directory:
                 continue
-            files.append(_SourceFile(_content_path(info.filename), archive.read(info)))
-    return files
+            path = _content_path(name)
+            if path in members:
+                raise ValueError(f"Archive contains duplicate content path: {path}")
+            members[path] = info
+        return [_SourceFile(path, archive.read(info)) for path, info in members.items()]
 
 
 def _read_folder_source(source: Path) -> list[_SourceFile]:
     files = []
+    root = source.resolve()
+    seen: set[str] = set()
     for path in source.rglob("*"):
         if not path.is_file():
             continue
-        files.append(_SourceFile(_content_path(path.relative_to(source).as_posix()), path.read_bytes()))
+        if not path.resolve().is_relative_to(root):
+            raise ValueError(f"Source contains a file linked outside its root: {path}")
+        content_path = _content_path(path.relative_to(source).as_posix())
+        if content_path in seen:
+            raise ValueError(f"Folder contains duplicate content path: {content_path}")
+        seen.add(content_path)
+        files.append(_SourceFile(content_path, path.read_bytes()))
     return files
 
 
 def _content_path(path: str) -> str:
-    normalized = path.replace("\\", "/").lstrip("/")
+    normalized = path.replace("\\", "/")
+    _validate_relative_path(normalized)
     if normalized.lower().startswith("content/"):
         normalized = normalized[len("Content/") :]
     return normalized
 
 
-def _is_g8f_pose_path(path: str) -> bool:
-    return _g8_pose_variant(path) == "F"
+_WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])", re.IGNORECASE)
 
 
-def _to_g9_content_path(path: str) -> str:
-    replacements = (
-        ("Genesis 8 Female", "Genesis 9"),
-        ("Genesis 8 Male", "Genesis 9"),
-        ("Genesis%208%20Female", "Genesis%209"),
-        ("Genesis%208%20Male", "Genesis%209"),
-        ("G8F", "G9"),
-        ("G8M", "G9"),
-        ("G8 F", "G9"),
-        ("G8 M", "G9"),
-    )
-    converted = path
-    for old, new in replacements:
-        converted = converted.replace(old, new)
-    return converted
+def _validate_relative_path(path: str) -> None:
+    # Validate raw components before pathlib can collapse them.
+    for part in path.split("/"):
+        if (
+            not part
+            or part.endswith((".", " "))
+            or _WINDOWS_DEVICE.fullmatch(part.partition(".")[0].rstrip(" "))
+            or any(ord(char) < 32 or char in '<>:"\\|?*' for char in part)
+        ):
+            raise ValueError(f"Unsafe relative path: {path!r}")
 
 
-def _to_g8_content_path(path: str, variant: str) -> str:
-    target_names = {
-        "Female": ("Genesis 8 Female", "Genesis%208%20Female", "G8F"),
-        "Male": ("Genesis 8 Male", "Genesis%208%20Male", "G8M"),
-        "Merged": ("Genesis 8", "Genesis%208", "G8"),
-    }
-    target_name, target_encoded, target_short = target_names[variant]
-    converted = path
-    replacements = (
-        ("Genesis 9", target_name),
-        ("Genesis%209", target_encoded),
-        ("G9", target_short),
-    )
-    for old, new in replacements:
-        converted = converted.replace(old, new)
-    return converted
-
-
-def _g8_target_variant(preset: PoseConversionPreset) -> str:
-    if preset == PoseConversionPreset.G9_TO_G8_MALE:
-        return "Male"
-    if preset == PoseConversionPreset.G9_TO_G8_MERGED:
-        return "Merged"
-    return "Female"
+def _output_path(root: Path, relative_path: str) -> Path:
+    _validate_relative_path(relative_path)
+    anchor = root.resolve()
+    expected = anchor / relative_path
+    if expected.resolve() != expected:
+        raise ValueError(f"Output path resolves through a link: {relative_path!r}")
+    return expected
 
 
 def _suffix_pose_path(path: str, suffix: str) -> str:
@@ -457,9 +570,9 @@ def _set_asset_id(pose: dict, output_content_path: str) -> None:
 def _thumbnail_pairs(source_path: str, output_path: str) -> tuple[tuple[str, str], ...]:
     source = PurePosixPath(source_path)
     output = PurePosixPath(output_path)
-    return (
-        (f"{source_path}.png", f"{output_path}.png"),
-        (source.with_suffix(".tip.png").as_posix(), output.with_suffix(".tip.png").as_posix()),
+    return tuple((source_path + suffix, output_path + suffix) for suffix in _IMAGE_SUFFIXES) + tuple(
+        (source.with_suffix(f".tip{suffix}").as_posix(), output.with_suffix(f".tip{suffix}").as_posix())
+        for suffix in _IMAGE_SUFFIXES
     )
 
 

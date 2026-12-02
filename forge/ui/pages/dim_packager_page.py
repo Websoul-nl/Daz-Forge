@@ -45,8 +45,11 @@ class DimPackagerPage(QWidget):
     def _build_layout(self) -> None:
         controller = self.controller
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(24, 18, 24, 14)
         layout.setSpacing(10)
+        title = QLabel("DIM Packager")
+        title.setProperty("forgeRole", "heading")
+        layout.addWidget(title)
 
         self.source_toolbar = QWidget()
         source_bar = QHBoxLayout(self.source_toolbar)
@@ -80,9 +83,14 @@ class DimPackagerPage(QWidget):
         self.selected_file_tab = self._build_selected_file_tab()
         self.gathered_files_tab = self._build_gathered_files_tab()
         self.inspector_tabs.addTab(self.product_tab, "Product")
-        self.inspector_tabs.addTab(self.product_image_tab, "Product Image")
-        self.inspector_tabs.addTab(self.selected_file_tab, "Selected File")
-        self.inspector_tabs.addTab(self.gathered_files_tab, "Gathered Files")
+        for pane, label, full_label in (
+            (self.product_image_tab, "Image", "Product image"),
+            (self.selected_file_tab, "File", "Selected file"),
+            (self.gathered_files_tab, "Gathered", "Gathered files"),
+        ):
+            index = self.inspector_tabs.addTab(pane, label)
+            self.inspector_tabs.setTabToolTip(index, full_label)
+            self.inspector_tabs.tabBar().setAccessibleTabName(index, full_label)
         review_splitter.addWidget(self.inspector_tabs)
         review_splitter.setSizes([920, 380])
         layout.addWidget(review_splitter, 1)

@@ -5,6 +5,34 @@ import numpy as np
 from .atlas import sample
 from .regions import rasterize_regions
 from .uv_seams import boundary_lookup, paired_edges
+from .source_pbr import has_texture
+
+
+SHARED_GLOSS = (
+    "Dual Lobe Specular Enable", "Dual Lobe Specular Weight", "Dual Lobe Specular Ratio",
+    "Dual Lobe Specular Reflectivity", "Dual Lobe Specular Roughness Mult",
+    "Specular Lobe 1 Roughness", "Specular Lobe 2 Roughness", "Specular Lobe 2 Roughness Mult",
+    "Glossy Layered Weight", "Glossy Roughness", "Glossy Reflectivity",
+    "Specular Occlusion Enable", "Specular Occlusion Grazing",
+    "Specular Occlusion Facing", "Specular Occusion Facing",
+)
+
+
+def compatible_skin_lighting(body, region):
+    return all(body.channels.get(key, {}).get("value") == region.channels.get(key, {}).get("value")
+               for key in ("Base Mixing", "Glossy Color Effect"))
+
+
+def match_skin_lighting(body, region):
+    """Use Body's unmapped gloss controls, preserving regional textures."""
+    if not compatible_skin_lighting(body, region):
+        return
+    for name in SHARED_GLOSS:
+        anchor = body.channels.get(name, {})
+        target = region.channels.get(name, {})
+        if (type(anchor.get("value")) in (bool, int, float) and type(target.get("value")) in (bool, int, float)
+                and not has_texture(anchor) and not has_texture(target)):
+            target.update(value=anchor["value"])
 
 
 def _strip(image, donor, field):

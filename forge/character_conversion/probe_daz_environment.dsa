@@ -1,0 +1,21 @@
+(function () {
+    if (!/^ForgeSetup_[a-f0-9]{32}$/.test(App.instanceName()) || App.scriptArgs.length < 1) {
+        return;
+    }
+    var content = App.getContentMgr();
+    var roots = [], assets = [];
+    for (var i = 0; i < content.getNumContentDirectories(); i++) {
+        roots.push(content.getContentDirectoryPath(i));
+    }
+    for (var j = 1; j < App.scriptArgs.length; j++) {
+        assets.push(content.getAbsolutePath(DzContentMgr.NativeDirs, App.scriptArgs[j]));
+    }
+    var out = new DzFile(App.scriptArgs[0]);
+    if (!out.open(DzFile.WriteOnly)) {
+        App.delayedExit(1);
+        return;
+    }
+    out.write(JSON.stringify({libraries: roots, assets: assets}));
+    out.close();
+    App.delayedExit();
+}());

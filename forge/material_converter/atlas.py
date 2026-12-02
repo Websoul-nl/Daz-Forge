@@ -4,8 +4,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtGui import QColorSpace, QImage, QImageReader, QImageWriter
+from PySide6.QtGui import QColorSpace, QImage, QImageReader
 
+from .texture_export import write_texture_jpeg, write_texture_png
 from .uv_lookup import decode_uv_lookup
 
 
@@ -27,22 +28,47 @@ def read_pixels(path: Path, color: bool) -> np.ndarray:
     return rgba
 
 
+def _srgb(pixels: np.ndarray) -> np.ndarray:
+    alpha = pixels[..., 3:4]
+    rgb = np.divide(pixels[..., :3], alpha, out=np.zeros_like(pixels[..., :3]), where=alpha > 1e-8)
+    return np.where(rgb <= .0031308, rgb * 12.92, 1.055 * np.maximum(rgb, 0) ** (1 / 2.4) - .055)
+
+
+def opaque_color_coverage(pixels: np.ndarray, ids: np.ndarray) -> bool:
+    """Only discard alpha that agrees with the transfer grid's coverage mask."""
+    if pixels.shape[:2] != ids.shape:
+        return False
+    any_covered = False
+    for start in range(0, len(ids), 64):
+        sl = slice(start, start + 64)
+        covered = ids[sl] != 0
+        any_covered |= bool(covered.any())
+        # Ignore floating-point error smaller than half a 16-bit PNG sample.
+        if not np.all(np.abs(pixels[sl, :, 3] - covered) <= .5 / 65535):
+            return False
+    return any_covered
+
+
+def write_base_color_jpeg(path: Path, pixels: np.ndarray) -> None:
+    encoded = np.empty((*pixels.shape[:2], 3), dtype=np.uint8)
+    source = pixels[::-1]
+    for start in range(0, len(source), 64):
+        sl = slice(start, start + 64)
+        if not np.isfinite(source[sl]).all():
+            raise ValueError("Texture contains nonfinite pixels")
+        encoded[sl] = np.rint(np.clip(_srgb(source[sl]), 0, 1) * 255)
+    write_texture_jpeg(path, encoded)
+
+
 def write_pixels(path: Path, pixels: np.ndarray, color: bool) -> None:
-    data = pixels.copy()
+    data = pixels.copy() if color else pixels
     if color:
-        alpha = data[..., 3:4]
-        rgb = np.divide(data[..., :3], alpha, out=np.zeros_like(data[..., :3]), where=alpha > 1e-8)
-        data[..., :3] = np.where(rgb <= .0031308, rgb * 12.92, 1.055 * np.maximum(rgb, 0) ** (1 / 2.4) - .055)
+        data[..., :3] = _srgb(pixels)
     if not np.isfinite(data).all():
         raise ValueError("Texture contains nonfinite pixels")
     data = np.ascontiguousarray(np.rint(np.clip(data[::-1], 0, 1) * 65535).astype(np.uint16))
-    img = QImage(data.data, data.shape[1], data.shape[0], data.strides[0], QImage.Format.Format_RGBA64)
-    if color:
-        img.setColorSpace(QColorSpace(QColorSpace.NamedColorSpace.SRgb))
-    writer = QImageWriter(str(path), b"png")
-    writer.setCompression(10)
-    if not writer.write(img):
-        raise OSError(f"{path.name}: {writer.errorString()}")
+    srgb = QColorSpace(QColorSpace.NamedColorSpace.SRgb) if color else None
+    write_texture_png(path, data, color_space=srgb)
 
 
 def read_transfer(path: Path, *, labels: str = "source_id") -> tuple[np.ndarray, np.ndarray]:
@@ -115,13 +141,17 @@ def sample(pixels: np.ndarray, uv: np.ndarray) -> np.ndarray:
             + (pixels[yy,x] * (1-tx[:,None]) + pixels[yy,xx] * tx[:,None]) * ty[:,None])
 
 
-def project(uv, ids, inputs: dict[int, tuple[Path | None, object]], *, color: bool) -> np.ndarray:
+def project(uv, ids, inputs: dict[int, tuple[Path | None, object]], *, color: bool,
+            mask_modes: dict[int, str] | None = None) -> np.ndarray:
     """Unassigned regions stay transparent; a constant neutral map has opaque coverage."""
     out = np.zeros((*ids.shape, 4), dtype=np.float32)
+    if mask_modes is not None:
+        out[..., 3] = 1
     groups = {}
     for slot, (path, scale) in inputs.items():
-        groups.setdefault((path, tuple(scale) if isinstance(scale, (list, tuple)) else scale), []).append(slot)
-    for (path, scale), slots in groups.items():
+        mode = mask_modes.get(slot) if mask_modes is not None else None
+        groups.setdefault((path, tuple(scale) if isinstance(scale, (list, tuple)) else scale, mode), []).append(slot)
+    for (path, scale, mode), slots in groups.items():
         image = None
         for start in range(0, len(ids), 64):
             y, x = np.nonzero(np.isin(ids[start:start+64], slots))
@@ -134,6 +164,9 @@ def project(uv, ids, inputs: dict[int, tuple[Path | None, object]], *, color: bo
             if image is None:
                 image = read_pixels(path, color)
             row = sample(image, uv[y, x])
+            if mode is not None:
+                row[:, :3] = row[:, 3:4] if mode == "alpha" else row[:, :3].mean(axis=1, keepdims=True)
+                row[:, 3] = 1
             row[:, :3] *= scale
             out[y, x] = row
     return out

@@ -195,5 +195,13 @@ def rules_by_source(rules: tuple[MappingRule, ...]) -> dict[ChannelRef, tuple[Ma
     return grouped
 
 
-RULES_BY_SOURCE: dict[ChannelRef, tuple[MappingRule, ...]] = rules_by_source(G8F_TO_G9_RULES)
+# Transfer overall size, not scale on individual rig bones or along local axes.
+RULES_BY_SOURCE: dict[ChannelRef, tuple[MappingRule, ...]] = rules_by_source(
+    tuple(
+        mapping_rule
+        for mapping_rule in G8F_TO_G9_RULES
+        if mapping_rule.source.group != "scale"
+        or mapping_rule.source in (ChannelRef("", "scale", "general"), ChannelRef("hip", "scale", "general"))
+    )
+)
 G9_TO_G8_RULES_BY_SOURCE: dict[ChannelRef, tuple[MappingRule, ...]] = rules_by_source(G9_TO_G8_RULES)

@@ -6,8 +6,10 @@ Daz Forge is a Windows desktop tool for preparing DAZ Studio content packages.
 
 Current tools:
 
+- Product: drop an installed DSX or ZIP once, review its available tasks, and export the selected work.
 - DIM Packager: scan a product folder or ZIP, or gather a product from an installed Runtime/Support DSX, review Smart Content metadata, and build a DIM-style ZIP.
-- Pose Converters: convert Genesis 8 Female pose products into Genesis 9 pose products and package the result.
+- Pose Converters: convert poses between Genesis 8 and Genesis 9 and package the result.
+- Character Conversion: convert supported Genesis 8 and 8.1 material presets to Genesis 9 and export a rig-fitting script for an existing Genesis 9 morph.
 - Optional model suggestions: ask a local LM Studio or Ollama model for metadata suggestions.
 
 The app is intentionally early-stage. Always test a generated DIM package in a clean DAZ library before sharing it.
@@ -58,12 +60,61 @@ or double-click:
 Start Daz Forge.bat
 ```
 
+## Development Data
+
+`.codex-local` is scratch space. Forge and the standard tests do not read it.
+Use `--data-dir` to keep development settings and prepared atlases outside the
+checkout, separate from the installed build's data.
+
+The standard pose tests use the small Websoul **Mother sitting** fixture in
+`tests/fixtures` and generate their own test ZIPs and sidecars. The optional
+Road Trip calibration comparison requires both
+`IM00083577-01_RoadTripPosesforGenesis8Female.zip` and `Road Trip 01 G9.duf`
+in a separate folder set through `DAZ_FORGE_SAMPLES`. Do not commit either
+Road Trip file.
+
+## Drop A Product
+
+1. On **Product**, drop a ZIP or a DSX from an installed library's
+   `Runtime/Support` folder, or use **Browse**. During inspection, Forge shows
+   neighboring manifests checked separately from files resolved for the
+   selected product. **Stop** cancels the inspection without keeping a partial
+   review. ZIP inspection does not extract the archive.
+2. Choose **Repack as-is** for a package of the original owned files, or
+   **Convert** for supported tasks. Ready tasks are initially checked. Uncheck
+   any you don't need. Choose a full skin only when the product has multiple
+   choices, and confirm the UV only if the preset doesn't identify it.
+3. Edit the **Product name** before exporting. A confirmed G8-to-G9
+   conversion can suggest **Darius 9** for **Darius 8**. **Product details**
+   lets you edit the output store, vendor, artists, and product image without
+   changing the source metadata. A repack keeps the original install
+   identity when available; a conversion uses a separate identity.
+4. Click **Export Product**. Open the export folder or `Review.json` to see
+   what was copied, converted, or needs attention. When selecting both poses
+   and materials, Forge writes separate DIM ZIPs in the same export folder.
+   The report records both the source metadata and the output identities.
+
+**Copy only** means the original assets are eligible for a repack, not that
+Forge can convert their geometry or shaders. **DAZ handoff** means Shape is
+not an automated task. Use the existing Character Conversion rigging script
+after importing a G9 morph in DAZ. It doesn't create the converted shape
+or character-specific JCMs. A missing file can block a full repack, but
+independent ready conversion tasks can still be exported. Forge never
+changes the installed files and does not overwrite previous Product exports.
+ZIP inputs support repacking and supported pose conversion. To convert a
+skin from a ZIP, install it and drop the product's DSX instead.
+
+Use the specialist tabs for loose folders, ZIPs, or DUFs, detailed Smart
+Content review, UV overrides, or the rigging script.
+
 ## Settings And Defaults
 
 Daz Forge creates `config/settings.json` if it does not exist.
 
-Open settings from the cog button in the top-right of the app. Use it to set:
+Open Settings using the cog tab at the end of the tab row. Use it to set:
 
+- the DAZ Studio instance whose library mappings Forge uses
+- extra content library folders under **Advanced settings**
 - test library, meaning an optional clean DAZ content library for package validation and test installs
 - DIM downloads folder
 - package output folder
@@ -72,6 +123,75 @@ Open settings from the cog button in the top-right of the app. Use it to set:
 - next product number
 - LM Studio and Ollama URLs
 - whether staging folders are preserved after builds
+
+Choose your DAZ Studio release or saved named instance and click **Connect**.
+The **Executable** field shows the selected installation's path. If Forge
+misses an installation, paste its full executable path or use **Browse** to
+select it, then click **Connect**. A custom executable uses that installation's
+default instance; choose a detected named instance to use its separate mappings.
+Forge saves the executable after a successful connection.
+Forge starts a separate background DAZ Studio session to read that instance's
+saved library mappings in order and check that DAZ can find the base figures,
+UV sets, stock Genesis 8 clones, and optional Anatomical Elements and PBRSkin
+shader. It does not load or change your open scene or save to your normal DAZ
+settings. After changing your DAZ mappings, use **Check Setup** to refresh them.
+
+Forge keeps the last successful mapping list so you can work offline. Extra
+folders under **Manual libraries** in **Advanced settings** are searched after the DAZ
+mappings. To use only those folders, select **Manual libraries** and click **Save**.
+Both conversion tabs use the first listed library containing the Genesis 9
+base mesh and Base Multi UDIM UVs together. A previously saved Genesis 9
+base library is carried into the indexed list the next time Settings loads.
+Check Setup reports installed assets; it does not build transfer maps.
+Test library, staging folder and the keep-staging option are reserved settings;
+the current build does not use them.
+
+For base skin, choose a Genesis 8 or 8.1 Female/Male profile, select **2K**
+or **4K**, and click **Prepare Forge**. Choose **native UVs** for a skin
+authored on the Genesis 8.1 layout, or **G8 UVs** for a Genesis 8.1 skin
+that uses the older layout. Preparation uses the chosen starter assets,
+the matching stock G8 clone for Genesis 9, and Blender 4.3 or later.
+Forge reads its saved calibration scene's stock asset references and runs
+the bake in a separate background Blender process. No changes are made to
+an open Studio scene or the DAZ libraries.
+Choose **All profiles** to prepare every supported profile at the selected
+resolution. If a profile cannot be prepared, Forge continues with the others.
+Stop leaves completed jobs and any previous atlases in place.
+
+Both conversion tabs match the detected figure and UV layout, prefer the
+selected resolution, and use the other resolution only if it is the only
+one prepared for that profile. One resolution per profile is enough.
+**Check Prep** shows readiness for all profiles at both sizes, including
+whether optional Anatomical Elements need to be prepared or refreshed.
+Use the info button next to the status to see the atlas locations
+and copy or open the cache folder. To back up the atlases, keep the whole
+`prepared-uv` directory including its current pointer files. This is
+`config/prepared-uv` in a source checkout or `data/prepared-uv` in the
+standalone build. Preparation covers the four skin tiles and their
+normal calibration. If the indexed libraries contain the matching stock
+Genesis 8 and Genesis 9 Anatomical Elements, Prepare Forge can also build a
+graft lookup for the chosen skin profile. For female profiles, Forge opens
+a separate background DAZ Studio instance and evaluates its calibration
+scene using the installed Genesis 9 base and clone. There is no file to pick.
+The fit is temporary and is not included in exports. If the matching
+Anatomical Elements are not installed, preparation still builds skin and normals.
+If DAZ Studio cannot complete the fit, Forge keeps the previous atlas active.
+Re-prepare older female atlases to use the fitted, welded mapping.
+Re-prepare older male atlases to use the stock welded rim, fold alignment,
+and internal UV join correction at 2K or 4K. These corrections use each
+product's own maps and preserve the color variation away from the joins.
+Conversion packages material presets and textures, not DAZ
+geometry. Fit the matching native G9 graft, apply the converted skin, then
+apply the AE preset. Missing assets, custom UVs and unsupported map
+channels are reported without stopping skin export. PBRSkin uses installed
+native G9 graft detail normals when the installed atlas matches the graft
+variant; source graft tangent-space normals are not transferred.
+Preparation does not include eyes, lashes, mouth,
+or nails. Skin texture resolution follows the input maps when exporting;
+the welded female graft keeps at least the selected atlas resolution. Base-color maps
+that are opaque over their UV coverage export as quality-90 JPEGs.
+Maps with meaningful alpha, overlays, and data maps such as bump, normal,
+roughness, and masks remain lossless PNGs.
 
 Default store is `LOCAL USER`. This is the safest choice for private packages because DAZ Studio can rewrite unknown custom stores to `LOCAL USER` if you edit and save product metadata inside DAZ.
 
@@ -257,6 +377,26 @@ does not lose detail. A layered image uses the largest of its base and paint
 layers for its shared canvas. Forge samples the source textures at the chosen
 size; it does not enlarge a previously baked texture. `Review.json` lists the
 exported map sizes.
+
+### Fit an imported Genesis 9 shape
+
+1. Import the converted OBJ as a new, editable morph on a fresh Genesis 9
+   figure in Daz Studio. Use Base resolution at frame 0, with no pose,
+   translation, animation, or other character shapes active. Set the new
+   morph to 100% and select only the Genesis 9 figure root.
+2. In **Character Conversion**, click **Export Rigging Script** and enter
+   the morph's internal name or unique dial label. This is independent of
+   the material source and export.
+3. Run the exported `.dsa` in Daz Studio. It fits joint centers and endpoints
+   while keeping the stock bend axes, links the fit to that morph dial,
+   and checks the rig at 0%, 50%, and 100%. It refuses to overwrite an existing
+   rig or reuse a morph that already has links. The scene and morph asset
+   are not saved automatically. Daz Studio Undo may leave ERC links in
+   place, so discard the test copy to abandon a successful fit.
+4. Open the dated `*-review-*.json` next to the script. Check knee and elbow
+   bends and a representative full-body pose before saving the morph asset.
+   The rig step does not create character-specific JCMs, transfer skin
+   weights, or convert the source shape.
 
 ## Optional Local AI
 

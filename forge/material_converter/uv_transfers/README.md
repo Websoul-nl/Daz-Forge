@@ -23,8 +23,7 @@ All six standard bundles use 2048 x 2048 lookup and calibration grids.
 The standard G8 Base Female data was sampled from the original 4K
 calibration. Output texture size still follows the source image, up to 4K.
 
-Keep personal 4K variants outside this tree, for example in a local
-`.codex-local/uv-transfers-4k/` collection. Use the same conversion folder
+Keep personal 4K variants outside the checkout. Use the same conversion folder
 names and manifest format, then select that collection through **Use a custom
 UV bundle**. The private variants do not belong in the default package.
 

@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from urllib.parse import unquote
 
-from forge.analyzer.support import parse_support_metadata
+from forge.analyzer.installed import InstalledProduct, load_installed_product
+from forge.analyzer.scan_progress import ScanControl
+from forge.analyzer.source import SourceScan
 from .character import SkinSource, UV_NAMES, inspect_skin
 from .pbr_presets import read_dson
 
@@ -28,37 +29,39 @@ class CharacterProduct:
     skins: tuple[SkinCandidate, ...]
     variants: tuple[Path, ...]
     missing: tuple[str, ...]
+    roots: tuple[Path, ...] = ()
+    variant_labels: tuple[tuple[Path, str], ...] = ()
 
 
-def load_character_product(path: Path) -> CharacterProduct:
-    dsx = path.resolve()
-    if (dsx.suffix.casefold() != ".dsx" or dsx.parent.name.casefold() != "support"
-            or dsx.parent.parent.name.casefold() != "runtime"):
-        raise ValueError("Select an installed product DSX from its library's Runtime/Support folder")
-    root = dsx.parent.parent.parent
-    metadata = parse_support_metadata(dsx.read_bytes())
+def load_character_product(path: Path, *, product: InstalledProduct | None = None,
+                           scan: SourceScan | None = None, extra_libraries=(),
+                           control: ScanControl | None = None) -> CharacterProduct:
+    product = product or load_installed_product(path, extra_libraries, control=control)
+    if Path(path).resolve() != product.manifest:
+        raise ValueError("The inspected product does not match the selected DSX.")
     skins, variants, missing = [], [], []
-    seen = set()
-    for asset in metadata.assets:
-        rel = unquote(asset.path.strip()).replace("\\", "/")
-        if rel.startswith("/") and not rel.startswith("//"):
-            rel = rel[1:]
-        path_parts = PurePosixPath(rel).parts
-        if (PurePosixPath(rel).suffix.casefold() != ".duf"
-                or not path_parts or path_parts[0].casefold() not in {"people", "presets"}
-                or any(p in {"", ".", ".."} or ":" in p or "\x00" in p for p in rel.split("/"))):
+    labels = []
+    excluded = {item.content_path.casefold() for item in scan.gathered_files if item.status in {"base", "external"}} if scan else set()
+    for checked, entry in enumerate(product.declarations):
+        if control:
+            control.report("Finding skin presets", checked, "declarations checked", total=len(product.declarations))
+        rel = entry.path
+        parts = PurePosixPath(rel).parts
+        if (PurePosixPath(rel).suffix.casefold() != ".duf" or rel.casefold() in excluded
+                or parts[0].casefold() not in {"people", "presets", "shaders", "shader presets"}):
             continue
-        path = (root / rel).resolve()
-        if not path.is_relative_to(root) or path in seen:
-            continue
-        seen.add(path)
-        if not path.is_file():
+        if entry.file is None:
             missing.append(rel)
             continue
+        path = entry.file.resolve()
+        labels.append((path, rel))
         try:
             document = read_dson(path)
+            if not isinstance(document, dict) or not isinstance(document.get("asset_info", {}), dict):
+                raise ValueError("Invalid DSON preset metadata.")
         except (ValueError, KeyError, OSError):
-            if "material" in asset.content_type.casefold() or "layered" in asset.content_type.casefold():
+            hint = entry.hint.content_type.casefold() if entry.hint else ""
+            if "material" in hint or "layered" in hint:
                 variants.append(path)
             continue
         kind = document.get("asset_info", {}).get("type")
@@ -81,4 +84,8 @@ def load_character_product(path: Path) -> CharacterProduct:
                 variants.append(path)
         else:
             skins.append(SkinCandidate(path, rel, source))
-    return CharacterProduct(dsx, root, metadata.product_name or dsx.stem, tuple(skins), tuple(variants), tuple(missing))
+    if control:
+        control.report("Finding skin presets", len(product.declarations), "declarations checked",
+                       total=len(product.declarations), force=True)
+    return CharacterProduct(product.manifest, product.library, product.metadata.product_name or product.manifest.stem,
+                            tuple(skins), tuple(variants), tuple(missing), product.roots, tuple(labels))

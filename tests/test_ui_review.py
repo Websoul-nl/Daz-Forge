@@ -151,13 +151,13 @@ def manual_payload() -> dict:
     }
 
 
-def test_main_window_wraps_packager_in_first_tab(qapp) -> None:
+def test_main_window_wraps_packager_in_legacy_tab(qapp) -> None:
     window = MainWindow(available_model_providers=())
 
-    assert window.tabs.count() >= 1
-    assert window.tabs.tabText(0) == "DIM Packager"
     assert isinstance(window.dim_packager_page, DimPackagerPage)
-    assert window.tabs.widget(0) is window.dim_packager_page
+    index = window.tabs.indexOf(window.dim_packager_page)
+    assert index > 0
+    assert window.tabs.tabText(index) == "DIM Packager"
     assert _has_ancestor(window.source_edit, window.dim_packager_page)
     assert _has_ancestor(window.build_package_button, window.dim_packager_page)
 
@@ -165,9 +165,10 @@ def test_main_window_wraps_packager_in_first_tab(qapp) -> None:
 def test_main_window_adds_pose_converter_tab(qapp) -> None:
     window = MainWindow(available_model_providers=())
 
-    assert window.tabs.count() >= 2
-    assert window.tabs.tabText(1) == "Pose Converters"
     assert isinstance(window.pose_converter_page, PoseConverterPage)
+    index = window.tabs.indexOf(window.pose_converter_page)
+    assert index > 0
+    assert window.tabs.tabText(index) == "Pose Converters"
     assert _has_ancestor(window.pose_source_edit, window.pose_converter_page)
     assert _has_ancestor(window.pose_product_name_edit, window.pose_converter_page)
     assert _has_ancestor(window.pose_convert_button, window.pose_converter_page)
@@ -199,20 +200,23 @@ def test_main_window_styles_regular_dropdowns_like_inputs(qapp) -> None:
     window = MainWindow(available_model_providers=())
     style = window.styleSheet()
 
-    assert "QLineEdit, QTextEdit, QComboBox {" in style
+    assert "QLineEdit, QTextEdit, QPlainTextEdit, QComboBox {" in style
     assert "QComboBox::drop-down" in style
     assert "QComboBox QAbstractItemView" in style
+    assert "chevron-down.svg" in style
 
 
-def test_main_window_has_top_right_settings_button(qapp) -> None:
+def test_main_window_has_accessible_cog_settings_tab(qapp) -> None:
     window = MainWindow(available_model_providers=())
+    index = window.tabs.indexOf(window.settings_page)
+    assert index == window.tabs.count() - 1
+    assert not window.tabs.tabIcon(index).isNull()
+    assert window.tabs.tabBar().accessibleTabName(index) == "Settings"
+    assert window.tabs.tabToolTip(index) == "Settings"
+    assert window.tabs.cornerWidget(Qt.Corner.TopRightCorner) is None
 
-    assert window.settings_button.text() == "⚙"
-    assert window.settings_button.toolTip() == "Settings"
-    assert window.tabs.cornerWidget(Qt.Corner.TopRightCorner) is window.settings_button
 
-
-def test_settings_dialog_saves_recommended_defaults(qapp, tmp_path: Path) -> None:
+def test_settings_page_saves_recommended_defaults(qapp, tmp_path: Path) -> None:
     settings_path = tmp_path / "settings.json"
     window = MainWindow(
         available_model_providers=(),
@@ -223,7 +227,7 @@ def test_settings_dialog_saves_recommended_defaults(qapp, tmp_path: Path) -> Non
         settings_path=settings_path,
     )
 
-    dialog = window.create_settings_dialog()
+    dialog = window.create_settings_page()
     dialog.default_daz_library_edit.setText(str(tmp_path / "Daz Library"))
     dialog.dim_downloads_folder_edit.setText(str(tmp_path / "DIM Downloads"))
     dialog.default_output_folder_edit.setText(str(tmp_path / "Package Output"))
@@ -235,7 +239,7 @@ def test_settings_dialog_saves_recommended_defaults(qapp, tmp_path: Path) -> Non
     dialog.ollama_base_url_edit.setText("http://127.0.0.1:11434")
     dialog.preserve_staging_checkbox.setChecked(True)
 
-    window.save_settings_from_dialog(dialog)
+    window.save_settings_from_page(dialog)
 
     saved = load_settings(settings_path)
     assert saved.default_daz_library == str(tmp_path / "Daz Library")
@@ -251,14 +255,17 @@ def test_settings_dialog_saves_recommended_defaults(qapp, tmp_path: Path) -> Non
     assert window.app_settings == saved
 
 
-def test_settings_dialog_labels_daz_library_as_clean_test_library(qapp) -> None:
+def test_settings_page_labels_daz_library_as_clean_test_library(qapp) -> None:
     window = MainWindow(available_model_providers=())
 
-    dialog = window.create_settings_dialog()
+    dialog = window.create_settings_page()
 
     assert dialog.test_library_label.text() == "Test library"
     assert "clean DAZ content library" in dialog.test_library_label.toolTip()
     assert "not your main content library" in dialog.default_daz_library_edit.toolTip()
+    assert not dialog.default_daz_library_edit.isEnabled()
+    assert not dialog.default_staging_folder_edit.isEnabled()
+    assert "uses its own temporary folders" in dialog.default_staging_folder_edit.toolTip()
     assert dialog.default_daz_library_edit.placeholderText() == "Optional clean DAZ test library"
     assert not hasattr(dialog, "default_store_code_edit")
 
@@ -278,12 +285,12 @@ def test_settings_save_does_not_overwrite_edited_pose_metadata(qapp, tmp_path: P
     window.pose_store_code_edit.setText("CUSTOM")
     window.pose_token_edit.setText("12345678")
 
-    dialog = window.create_settings_dialog()
+    dialog = window.create_settings_page()
     dialog.default_store_combo.setCurrentText("Renderosity")
     dialog.default_store_prefix_edit.setText("RND")
     dialog.next_product_number_edit.setText("90000042")
 
-    window.save_settings_from_dialog(dialog)
+    window.save_settings_from_page(dialog)
 
     assert window.pose_store_combo.currentText() == "Custom Store"
     assert window.pose_store_prefix_edit.text() == "CST"
@@ -297,9 +304,10 @@ def test_packager_page_uses_product_and_selected_file_inspector_tabs(qapp) -> No
 
     assert page.inspector_tabs.count() == 4
     assert page.inspector_tabs.tabText(0) == "Product"
-    assert page.inspector_tabs.tabText(1) == "Product Image"
-    assert page.inspector_tabs.tabText(2) == "Selected File"
-    assert page.inspector_tabs.tabText(3) == "Gathered Files"
+    assert page.inspector_tabs.tabText(1) == "Image"
+    assert page.inspector_tabs.tabText(2) == "File"
+    assert page.inspector_tabs.tabText(3) == "Gathered"
+    assert page.inspector_tabs.tabToolTip(3) == "Gathered files"
     assert _has_ancestor(window.product_name_edit, page.product_tab)
     assert _has_ancestor(window.store_combo, page.product_tab)
     assert _has_ancestor(window.provider_combo, page.product_tab)
@@ -472,8 +480,7 @@ def test_source_drop_routes_to_active_tab(qapp, tmp_path: Path, monkeypatch, con
     monkeypatch.setattr(window, "set_pose_source_path", lambda path: calls.append(("pose", path)))
     monkeypatch.setattr(window, "set_source_path", lambda path: calls.append(("dim", path)))
     monkeypatch.setattr(window, "analyze_current_source", lambda: calls.append(("analyze", None)))
-    if converter_tab:
-        window.tabs.setCurrentWidget(window.pose_converter_page)
+    window.tabs.setCurrentWidget(window.pose_converter_page if converter_tab else window.dim_packager_page)
     mime = QMimeData()
     mime.setUrls([QUrl.fromLocalFile(str(source))])
     event = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime,
@@ -506,7 +513,11 @@ def test_pose_converter_dsx_source_prefills_name_and_token(qapp, tmp_path: Path)
 def test_pose_converter_drop_and_build_installed_dsx(qapp, tmp_path: Path) -> None:
     dsx = tmp_path / "Library" / "Runtime" / "Support" / "Product.dsx"
     pose = "People/Genesis 8 Female/Poses/Carry/Pose.duf"
-    write_file(dsx.parents[2] / pose, dson("preset_pose"))
+    document = json.loads(dson("preset_pose"))
+    document["scene"] = {"animations": [
+        {"url": "name://@selection/lShldrBend:?rotation/x/value", "keys": [[0, 25]]},
+    ]}
+    write_file(dsx.parents[2] / pose, json.dumps(document))
     write_file(dsx, f'''<ContentDBInstall VERSION="1.0"><Products>
       <Product VALUE="Carry for Genesis 8 Female">
         <StoreID VALUE="DAZ 3D"/><ProductToken VALUE="83577"/>

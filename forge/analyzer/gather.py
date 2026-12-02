@@ -6,6 +6,8 @@ included. Referenced base, third-party and unresolved files stay in the report.
 from __future__ import annotations
 
 from collections import deque
+from functools import cache
+from itertools import chain
 from pathlib import Path, PurePosixPath
 import json
 import posixpath
@@ -14,6 +16,8 @@ from typing import Iterable
 from urllib.parse import unquote
 
 from forge.analyzer.dson import DsonParseError, _decode_dson_bytes
+from forge.analyzer.installed import InstalledProduct, find_library_file, load_installed_product, support_path_candidates
+from forge.analyzer.scan_progress import ScanControl
 from forge.analyzer.source import (
     DAZ_ROOTS, GatheredFile, SourceFile, SourceScan,
     SourceScanError, _find_duplicates,
@@ -78,21 +82,29 @@ def _normalized_path(raw: str, *, parent: str = "") -> str:
     return "/".join(parts)
 
 
-def _references(data: bytes, content_path: str) -> tuple[str, ...]:
+def _references(data: bytes, content_path: str, control: ScanControl | None = None) -> tuple[str, ...]:
     """Walk DSON JSON strings, including gzip/ZIP-compressed DAZ assets."""
     try:
         document = json.loads(_decode_dson_bytes(data))
     except (DsonParseError, ValueError, OSError, EOFError, ImportError, RecursionError) as exc:
         raise ValueError(f"Cannot inspect DSON {content_path}: {exc}") from exc
     result: set[str] = set()
+    visited = 0
 
-    def visit(node: object) -> None:
+    def visit(node: object, *, image_metadata: bool = False) -> None:
+        nonlocal visited
+        if control:
+            visited += 1
+            if not visited % 1024:
+                control.check()
         if isinstance(node, dict):
-            for value in node.values():
-                visit(value)
+            for key, value in node.items():
+                if key == "asset_info" or (image_metadata and key in {"name", "label", "id"}):
+                    continue
+                visit(value, image_metadata=image_metadata or key == "image_library")
         elif isinstance(node, list):
             for value in node:
-                visit(value)
+                visit(value, image_metadata=image_metadata)
         elif isinstance(node, str):
             normalized = _normalized_path(node, parent=content_path)
             if normalized and PurePosixPath(normalized).suffix.lower() in REFERENCE_EXTENSIONS:
@@ -106,48 +118,44 @@ def _references(data: bytes, content_path: str) -> tuple[str, ...]:
     return tuple(sorted(result, key=str.lower))
 
 
-def _library_root(dsx: Path) -> Path:
-    if (dsx.parent.name.lower() != "support"
-            or dsx.parent.parent.name.lower() != "runtime"):
-        raise SourceScanError("DSX must be inside a DAZ library's Runtime/Support folder.")
-    return dsx.parent.parent.parent.resolve()
-
-
-def _find_path(roots: tuple[Path, ...], content_path: str) -> Path | None:
-    for root in roots:
-        candidate = root.joinpath(*PurePosixPath(content_path).parts)
-        if not candidate.is_file():
-            continue
-        # Do not permit a symlink to smuggle a file from outside a library.
-        try:
-            candidate.resolve().relative_to(root)
-        except ValueError:
-            continue
-        return candidate
-    return None
-
-
-def _other_product_owners(roots: tuple[Path, ...], selected: Path) -> dict[str, str]:
-    """Index DSX-declared ownership across configured libraries, not file proximity."""
-    owners: dict[str, str] = {}
+def _other_product_claims(roots: tuple[Path, ...], selected: Path, control: ScanControl | None
+                          ) -> dict[tuple[Path, str], list[tuple[str, str | None]]]:
+    """Index names only; check the filesystem when a selected path matches a claim."""
+    claims: dict[tuple[Path, str], list[tuple[str, str | None]]] = {}
+    checked = 0
+    phase = "Checking other products for shared files"
+    if control:
+        control.report(phase, checked, "neighboring manifests checked")
     for root in roots:
         support_dir = root / "Runtime" / "Support"
-        if not support_dir.is_dir():
+        if not support_dir.is_dir() or not support_dir.resolve().is_relative_to(root):
             continue
         for path in support_dir.glob("*.dsx"):
             resolved = path.resolve()
-            if resolved == selected.resolve() or not resolved.is_relative_to(root):
+            if resolved == selected or not resolved.is_relative_to(root):
                 continue
+            if control:
+                control.report(phase, checked, "neighboring manifests checked")
+            checked += 1
             try:
                 metadata = parse_support_metadata(path.read_bytes())
             except (OSError, SupportParseError):
                 continue
             owner = metadata.product_name or path.stem
-            for raw in (*[asset.path for asset in metadata.assets], *metadata.support_assets):
-                normalized = _normalized_path(raw)
-                if normalized:
-                    owners.setdefault(normalized.casefold(), owner)
-    return owners
+            for index, raw in enumerate(chain((asset.path for asset in metadata.assets), metadata.support_assets)):
+                if control and not index % 256:
+                    control.check()
+                candidates = support_path_candidates(raw)
+                for position, name in enumerate(candidates):
+                    if is_daz_base_file(name):
+                        continue
+                    bucket = claims.setdefault((root, name.casefold()), [])
+                    # Preserve declaration order, but nothing can win after an exact match.
+                    if not bucket or bucket[-1][1] is not None:
+                        bucket.append((owner, candidates[0] if position else None))
+    if control:
+        control.report(phase, checked, "neighboring manifests checked", force=True)
+    return claims
 
 
 def _product_prefixes(declared: set[str]) -> set[str]:
@@ -182,62 +190,75 @@ def _product_related(content_path: str, prefixes: set[str]) -> bool:
     return any(key.startswith(prefix) for prefix in prefixes)
 
 
-def gather_dsx(dsx: Path, extra_libraries: Iterable[Path] = ()) -> SourceScan:
-    selected = Path(dsx).resolve()
-    if not selected.is_file() or selected.suffix.lower() != ".dsx":
-        raise SourceScanError(f"Not a DSX file: {selected}")
-    root = _library_root(selected)
-    roots = tuple(dict.fromkeys(
-        [root, *(Path(path).resolve() for path in extra_libraries if Path(path).is_dir())]
-    ))
-    try:
-        metadata = parse_support_metadata(selected.read_bytes())
-    except (OSError, SupportParseError) as exc:
-        raise SourceScanError(f"Cannot read product DSX: {exc}") from exc
-
+def gather_dsx(dsx: Path, extra_libraries: Iterable[Path] = (), *, product: InstalledProduct | None = None,
+               control: ScanControl | None = None) -> SourceScan:
+    product = product or load_installed_product(dsx, extra_libraries, control=control)
+    if product.manifest != Path(dsx).resolve():
+        raise SourceScanError("The inspected product does not match the selected DSX.")
+    selected, root, roots = product.manifest, product.library, product.roots
     own_dsx = selected.relative_to(root).as_posix()
-    declared = {
-        normalized for raw in (
-            *(asset.path for asset in metadata.assets),
-            *metadata.support_assets,
-            "/" + own_dsx,
-        )
-        if (normalized := _normalized_path(raw))
-    }
-    if not metadata.assets and not metadata.support_assets:
-        raise SourceScanError("DSX contains no Assets or SupportAssets to gather.")
+    declarations = {entry.path.casefold(): entry for entry in product.declarations}
+    declared = {entry.path for entry in declarations.values()} | {own_dsx}
+    claims = _other_product_claims(roots, selected, control)
+
+    @cache
+    def locate(path: str) -> tuple[Path | None, Path | None]:
+        entry = declarations.get(path.casefold())
+        return (entry.file, entry.library) if entry else find_library_file(roots, path)
+
+    @cache
+    def claimed_owner(library: Path | None, key: str) -> str | None:
+        if library is not None:
+            for owner, literal in claims.get((library, key), ()):
+                # An escaped spelling only wins if the literal name is absent.
+                if literal is None or find_library_file((library,), literal)[0] is None:
+                    return owner
+        return None
 
     # Product image and asset thumbnails are often omitted from SupportAssets.
     for suffix in (".jpg", ".jpeg", ".png"):
         image = selected.with_suffix(suffix)
-        if image.is_file():
+        if image.is_file() and image.resolve().is_relative_to(root):
             declared.add(image.relative_to(root).as_posix())
-    for path in tuple(declared):
+    thumbnail_sources = tuple(declared)
+    for checked, path in enumerate(thumbnail_sources):
+        if control:
+            control.report("Finding product thumbnails", checked, "files checked", total=len(thumbnail_sources))
         if PurePosixPath(path).suffix.lower() not in DSON_EXTENSIONS:
             continue
+        location, library = locate(path)
+        if location is None or is_daz_base_file(path) or claimed_owner(library, path.casefold()):
+            continue
         for suffix in THUMBNAIL_SUFFIXES:
-            thumbnail = _find_path(roots, path + suffix)
+            thumbnail = locate(path + suffix)[0]
             if thumbnail:
                 declared.add(path + suffix)
             if suffix.startswith(".tip."):
                 tip_path = PurePosixPath(path).with_suffix(suffix).as_posix()
-                if _find_path(roots, tip_path):
+                if locate(tip_path)[0]:
                     declared.add(tip_path)
 
-    owners = _other_product_owners(roots, selected)
-    prefixes = _product_prefixes({
-        path for path in declared
-        if not is_daz_base_file(path) and path.casefold() not in owners
-    })
+    owned_paths = set()
+    for path in declared:
+        if control:
+            control.check()
+        if not is_daz_base_file(path) and not claimed_owner(locate(path)[1], path.casefold()):
+            owned_paths.add(path)
+    prefixes = _product_prefixes(owned_paths)
     found: dict[str, SourceFile] = {}
     records: dict[str, GatheredFile] = {}
     warnings: list[str] = []
-    hard_errors: list[str] = []
+    hard_errors = [f"Invalid product declaration: {raw!r}" for raw in product.rejected]
     queue: deque[tuple[str, str]] = deque(
         (path, "Declared in product metadata") for path in sorted(declared, key=str.lower)
     )
+    scheduled = {path.casefold() for path in declared}
+    resolved_count = 0
 
     while queue:
+        if control:
+            control.report("Resolving product files", len(records), "paths checked",
+                           resolved=resolved_count, queued=len(queue))
         content_path, via = queue.popleft()
         key = content_path.casefold()
         if key in records:
@@ -247,7 +268,7 @@ def gather_dsx(dsx: Path, extra_libraries: Iterable[Path] = ()) -> SourceScan:
             records[key] = GatheredFile(content_path, "base", "Protected DAZ base asset")
             continue
 
-        location = _find_path(roots, content_path)
+        location, library = locate(content_path)
         if location is None:
             records[key] = GatheredFile(content_path, "missing", f"Referenced by {via}")
             if explicitly_owned:
@@ -255,12 +276,14 @@ def gather_dsx(dsx: Path, extra_libraries: Iterable[Path] = ()) -> SourceScan:
             else:
                 warnings.append(f"Unresolved dependency: {content_path} (from {via})")
             continue
+        resolved_count += 1
 
         # Another product's ownership claim beats mere references, even if
         # the selected DSX also happens to list that shared dependency.
-        if key in owners:
+        owner = claimed_owner(library, key)
+        if owner and content_path != own_dsx:
             records[key] = GatheredFile(
-                content_path, "external", f"Owned by installed product: {owners[key]}",
+                content_path, "external", f"Owned by installed product: {owner}",
                 str(location),
             )
             continue
@@ -286,17 +309,24 @@ def gather_dsx(dsx: Path, extra_libraries: Iterable[Path] = ()) -> SourceScan:
 
         if PurePosixPath(content_path).suffix.lower() in DSON_EXTENSIONS:
             try:
-                references = _references(location.read_bytes(), content_path)
+                references = _references(location.read_bytes(), content_path, control)
             except ValueError as exc:
                 warnings.append(str(exc))
                 continue
             for reference in references:
-                if reference.casefold() not in records:
+                key = reference.casefold()
+                if key not in scheduled:
                     queue.append((reference, content_path))
+                    scheduled.add(key)
         elif PurePosixPath(content_path).suffix.lower() in {".dsa", ".dse"}:
             warnings.append(f"Dynamic script references cannot be fully inspected: {content_path}")
 
+    if control:
+        control.report("Resolving product files", len(records), "paths checked",
+                       resolved=resolved_count, queued=0, force=True)
     files = tuple(sorted(found.values(), key=lambda item: item.content_path.casefold()))
+    if not any(not file.content_path.casefold().startswith("runtime/support/") for file in files):
+        hard_errors.append("No owned product files were found to repackage.")
     records_sorted = tuple(sorted(records.values(), key=lambda item: (item.status, item.content_path.casefold())))
     return SourceScan(
         source_kind="dsx",
@@ -307,4 +337,6 @@ def gather_dsx(dsx: Path, extra_libraries: Iterable[Path] = ()) -> SourceScan:
         warnings=tuple(dict.fromkeys(warnings)),
         hard_errors=tuple(dict.fromkeys(hard_errors)),
         gathered_files=records_sorted,
+        support_metadata=product.metadata,
+        declared_hints=tuple((entry.path, entry.hint) for entry in declarations.values() if entry.hint is not None),
     )

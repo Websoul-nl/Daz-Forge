@@ -8,7 +8,8 @@ import re
 from forge.analyzer.dson import DsonAssetInfo, DsonParseError, parse_dson_asset_info
 from forge.analyzer.inventory import InventoryItem, InventoryResult
 from forge.analyzer.source import SourceFile, SourceScan, read_source_file
-from forge.analyzer.support import SupportAssetHint, SupportParseError, parse_support_metadata
+from forge.analyzer.installed import scan_support_hints
+from forge.analyzer.support import SupportAssetHint
 
 
 CONTENT_TYPE_BY_DSON_TYPE = {
@@ -280,22 +281,9 @@ def _infer_product_type(content_counts: Counter[str]) -> str:
 
 def _load_support_hints(scan: SourceScan) -> dict[str, tuple[SupportAssetHint, ...]]:
     grouped: dict[str, list[SupportAssetHint]] = {}
-    for source_file in scan.files:
-        lower = source_file.content_path.lower()
-        if not lower.startswith("runtime/support/") or not lower.endswith(".dsx"):
-            continue
-        try:
-            metadata = parse_support_metadata(read_source_file(scan, source_file))
-        except (SupportParseError, OSError):
-            continue
-        for asset in metadata.assets:
-            key = _normalize_support_asset_path(asset.path)
-            grouped.setdefault(key, []).append(asset)
+    for key, asset in scan_support_hints(scan):
+        grouped.setdefault(key, []).append(asset)
     return {key: tuple(value) for key, value in grouped.items()}
-
-
-def _normalize_support_asset_path(path: str) -> str:
-    return path.lstrip("/")
 
 
 def _collect_warnings(product: ProductSuggestion, assets: tuple[AssetSuggestion, ...]) -> tuple[str, ...]:

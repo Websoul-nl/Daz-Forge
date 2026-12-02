@@ -6,15 +6,22 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QPushButton, QPlainTextEdit, QVBoxLayout, QWidget,
 )
 
+from forge.analyzer.gather import gather_dsx
+from forge.analyzer.installed import load_installed_product
+from forge.analyzer.source import source_snapshot
+from forge.character_conversion.rigging import export_rigging_script
+from forge.library_setup import G9_LIBRARY_REQUIRED, find_g9_library
 from forge.material_converter.character import (
-    BUNDLED_TRANSFERS, PBR, UBER, UV_NAMES, convert_character, has_bundled_transfers, inspect_skin,
+    BUNDLED_TRANSFERS, PBR, UBER, UV_NAMES, compatible_prepared_transfer, convert_character,
+    has_bundled_transfers, inspect_skin,
 )
 from forge.material_converter.pbr_presets import read_dson
 from forge.material_converter.product import load_character_product
+from forge.ui.theme import heading
 
 
 class CharacterWorker(QObject):
@@ -37,19 +44,24 @@ class CharacterWorker(QObject):
 
 
 class CharacterConversionPage(QWidget):
-    def __init__(self, *, output="", parent=None):
+    def __init__(self, *, output="", libraries=lambda: (), prepared_transfer=lambda: None, parent=None):
         super().__init__(parent)
         self.thread = None
         self.worker = None
         self.source = None
         self.product = None
+        self._libraries = libraries
+        self._prepared_transfer = prepared_transfer
+        self._product_scan = None
+        self._product_stamp = None
+        self._skin_stamp = None
         self.skin_path = None
         self.has_bundled_transfer = False
+        self.prepared_manifest = None
         self.report_path = None
         self.preset = QLineEdit()
         self.preset.setAcceptDrops(False)
         self.name = QLineEdit()
-        self.library = QLineEdit()
         self.custom_transfer = QCheckBox("Use a custom UV bundle")
         self.transfer = QLineEdit()
         self.transfer.setPlaceholderText("Select a UV bundle folder")
@@ -65,11 +77,14 @@ class CharacterConversionPage(QWidget):
         self.review = QPlainTextEdit()
         self.review.setReadOnly(True)
         self.review.setAcceptDrops(False)
+        self.review.setPlaceholderText("No export to review")
         self.skin_choices = QComboBox()
         self.skin_choices.hide()
         self.inspect_button = QPushButton("Inspect Source")
         self.convert_button = QPushButton("Export Materials")
+        self.convert_button.setProperty("forgeAction", "primary")
         self.convert_button.setEnabled(False)
+        self.rigging_button = QPushButton("Export Rigging Script")
         self.open_button = QPushButton("Open Export")
         self.open_button.setEnabled(False)
         self._rows = []
@@ -79,7 +94,6 @@ class CharacterConversionPage(QWidget):
         form.addRow(self.skin_choices)
         form.addRow("Character name", self.name)
         form.addRow("Source UV", self.uv)
-        form.addRow("Genesis 9 base library", self._path_row(self.library))
         form.addRow(self.custom_transfer)
         self.transfer_row = self._path_row(self.transfer)
         form.addRow("UV transfer override", self.transfer_row)
@@ -92,23 +106,25 @@ class CharacterConversionPage(QWidget):
         self._sync_transfer_rows()
         actions = QHBoxLayout()
         actions.addStretch(1)
-        for button in (self.inspect_button, self.convert_button, self.open_button):
+        for button in (self.inspect_button, self.convert_button, self.open_button, self.rigging_button):
             actions.addWidget(button)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(24, 18, 24, 14)
+        layout.addWidget(heading("Character conversion"))
         layout.addLayout(form)
         layout.addLayout(actions)
         layout.addWidget(self.status)
-        layout.addWidget(QLabel("Review"))
+        layout.addWidget(heading("Review", section=True))
         layout.addWidget(self.review, 1)
 
-        self.preset.textChanged.connect(self._reset)
+        self.preset.textChanged.connect(self._source_changed)
         self.uv.currentIndexChanged.connect(self._inspect_skin)
         self.skin_choices.currentIndexChanged.connect(self._inspect_skin)
         self.custom_transfer.toggled.connect(self._sync_transfer_rows)
         self.inspect_button.clicked.connect(self.inspect)
         self.preset.returnPressed.connect(self.inspect)
         self.convert_button.clicked.connect(self._convert)
+        self.rigging_button.clicked.connect(self._export_rigging)
         self.open_button.clicked.connect(self._open)
 
     def _path_row(self, edit, *, file=False):
@@ -138,8 +154,19 @@ class CharacterConversionPage(QWidget):
             self.preset.setText(str(path))
             self.inspect()
 
+    def _source_changed(self):
+        self.name.clear()
+        self.variants.clear()
+        self.transfer.clear()
+        self.uv.blockSignals(True)
+        self.uv.setCurrentIndex(0)
+        self.uv.blockSignals(False)
+        self._reset()
+
     def _reset(self):
         self.product = None
+        self._product_scan = None
+        self._product_stamp = None
         self.skin_path = None
         self.skin_choices.blockSignals(True)
         self.skin_choices.clear()
@@ -149,8 +176,13 @@ class CharacterConversionPage(QWidget):
         self._reset_skin()
 
     def _reset_skin(self):
+        self._skin_stamp = None
+        self.report_path = None
+        self.open_button.setEnabled(False)
+        self.review.clear()
         self.source = None
         self.has_bundled_transfer = False
+        self.prepared_manifest = None
         self.custom_transfer.setChecked(False)
         self._sync_transfer_rows()
         self.route.setText("No skin inspected")
@@ -171,6 +203,14 @@ class CharacterConversionPage(QWidget):
             show_picker = not self.has_bundled_transfer or self.custom_transfer.isChecked()
         self.form.setRowVisible(self.transfer_row, show_picker)
 
+    def refresh_transfer(self):
+        if self.source is not None:
+            self.prepared_manifest = compatible_prepared_transfer(self._prepared_transfer(), self.source)
+            self.has_bundled_transfer = self.prepared_manifest is not None or has_bundled_transfers(
+                BUNDLED_TRANSFERS, self.source,
+            )
+        self._sync_transfer_rows()
+
     @Slot()
     def inspect(self):
         self._reset()
@@ -179,7 +219,10 @@ class CharacterConversionPage(QWidget):
         path = Path(self.preset.text().strip())
         if path.suffix.casefold() == ".dsx":
             try:
-                self.product = load_character_product(path)
+                installed = load_installed_product(path, self._libraries())
+                self._product_scan = gather_dsx(path, product=installed)
+                self._product_stamp = source_snapshot(self._product_scan)
+                self.product = load_character_product(path, product=installed, scan=self._product_scan)
             except (OSError, ValueError, KeyError) as exc:
                 self.status.setText(str(exc))
                 return
@@ -213,13 +256,14 @@ class CharacterConversionPage(QWidget):
             return
         self.skin_path = path
         try:
+            stamp = path.stat()
             self.source = inspect_skin(read_dson(path), self._confirmed_uv())
-            self.has_bundled_transfer = has_bundled_transfers(BUNDLED_TRANSFERS, self.source)
+            self._skin_stamp = (stamp.st_size, stamp.st_mtime_ns, stamp.st_ino)
         except (OSError, ValueError, KeyError) as exc:
             self.source = None
             self.status.setText(str(exc))
             return
-        self._sync_transfer_rows()
+        self.refresh_transfer()
         self.route.setText(self.source.routes[0])
         self.include_pbr.setVisible(self.source.shader == UBER)
         self.status.setText(f"{self.source.generation} | {self.source.uv} | {self.source.shader}")
@@ -233,17 +277,59 @@ class CharacterConversionPage(QWidget):
                        self.custom_transfer, self.include_pbr, self.inspect_button):
             widget.setEnabled(not running)
         self.convert_button.setEnabled(not running and self.source is not None)
+        self.rigging_button.setEnabled(not running)
         self.open_button.setEnabled(not running and self.report_path is not None)
+
+    @Slot()
+    def _export_rigging(self):
+        if self.is_running():
+            return
+        morph, accepted = QInputDialog.getText(
+            self, "Export Rigging Script", "Converted G9 morph name or unique dial label:",
+        )
+        if not accepted or not morph.strip():
+            return
+        start = Path(self.output.text().strip()) / "Fit G9 Shape Rig.dsa"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Rigging Script", str(start), "Daz Studio Script (*.dsa)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return
+        destination = Path(path)
+        if not destination.suffix:
+            destination = destination.with_suffix(".dsa")
+        try:
+            script = export_rigging_script(destination, morph)
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
+        else:
+            self.status.setText(f"Rigging script exported: {script}")
 
     @Slot()
     def _convert(self):
         if self.thread is not None or not self.source:
             return
-        required = (self.library, self.output, self.name)
-        if any(not field.text().strip() for field in required):
-            self.status.setText("Select the base library and export folder; enter the character name.")
+        try:
+            stamp = self.skin_path.stat()
+            unchanged = self._skin_stamp == (stamp.st_size, stamp.st_mtime_ns, stamp.st_ino)
+            if self._product_scan is not None:
+                unchanged = unchanged and source_snapshot(self._product_scan) == self._product_stamp
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            self.convert_button.setEnabled(False)
+            self.status.setText("The product changed after inspection. Inspect Source again before exporting.")
             return
-        override = None
+        if not self.output.text().strip() or not self.name.text().strip():
+            self.status.setText("Select the export folder and enter the character name.")
+            return
+        library = find_g9_library(self._libraries())
+        if library is None:
+            self.status.setText(G9_LIBRARY_REQUIRED)
+            return
+        self.refresh_transfer()
+        override = self.prepared_manifest
         if not self.has_bundled_transfer or self.custom_transfer.isChecked():
             if not self.transfer.text().strip():
                 self.status.setText("Select a UV transfer folder for this source layout.")
@@ -252,12 +338,12 @@ class CharacterConversionPage(QWidget):
         self.report_path = None
         self.review.clear()
         self._set_running(True)
-        args = self.skin_path, Path(self.library.text().strip()), override, Path(self.output.text().strip())
+        args = self.skin_path, library, override, Path(self.output.text().strip())
         options = {
             "character_name": self.name.text().strip(), "confirmed_uv": self._confirmed_uv(),
             "include_pbr": self.source.shader != PBR and self.include_pbr.isChecked(),
             "variants_folder": Path(self.variants.text().strip()) if not self.product and self.variants.text().strip() else None,
-            "product_dsx": self.product.manifest if self.product else None,
+            "character_product": self.product,
         }
         self.thread = QThread(self)
         self.worker = CharacterWorker(args, options)

@@ -28,6 +28,7 @@ class SupportMetadata:
     artists: tuple[str, ...]
     assets: tuple[SupportAssetHint, ...]
     support_assets: tuple[str, ...] = ()
+    vendor: str = ""
 
 
 def parse_support_metadata(data: bytes) -> SupportMetadata:
@@ -48,6 +49,7 @@ def parse_support_metadata(data: bytes) -> SupportMetadata:
         artists=tuple(_values(product.findall("./Artists/Artist"))),
         assets=tuple(_parse_asset(asset) for asset in product.findall("./Assets/Asset")),
         support_assets=tuple(_values(product.findall("./SupportAssets/SupportAsset"))),
+        vendor=_child_value(product, "Vendor") or _child_value(product, "VendorName"),
     )
 
 

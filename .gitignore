@@ -8,3 +8,4 @@ __pycache__/
 .pytest_cache/
 config/settings.json
 config/product-tokens.json
+/config/prepared-uv/

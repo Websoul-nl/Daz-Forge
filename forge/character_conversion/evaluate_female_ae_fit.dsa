@@ -1,0 +1,83 @@
+(function () {
+    // Never execute in the user's normal DAZ session.
+    if (!/^ForgeFemaleAE_[a-f0-9]{32}$/.test(App.instanceName())) {
+        return;
+    }
+    function writeResult(result) {
+        var out = new DzFile(App.scriptArgs[1]);
+        if (!out.open(DzFile.WriteOnly)) {
+            throw new Error("Could not write the female AE fit.");
+        }
+        out.write(JSON.stringify(result));
+        out.close();
+    }
+    try {
+        var content = App.getContentMgr();
+        content.setContentDirectories(App.scriptArgs.slice(2), false);
+        if (!content.openFile(App.scriptArgs[0], true)) {
+            throw new Error("DAZ Studio could not load the Forge calibration scene.");
+        }
+        var target = Scene.findNodeByLabel("Forge Female AE Fit");
+        if (!target || !target.getObject()) {
+            throw new Error("The Genesis 9 base figure could not be loaded.");
+        }
+        var left = target.findBone("l_thigh");
+        var right = target.findBone("r_thigh");
+        if (!left || !right) {
+            throw new Error("The Genesis 9 thigh joints could not be loaded.");
+        }
+        var obj = target.getObject();
+        var clone = obj.findModifier("CloneGenesis8Female");
+        if (!clone || Math.abs(clone.getValueControl().getValue() - 1) > 0.0001) {
+            throw new Error("DAZ Studio did not apply the stock Genesis 8 Female clone.");
+        }
+        var shape = obj.getCurrentShape();
+        var lod = shape.findProperty("lodlevel");
+        if (lod) {
+            lod.setValue(0);
+        }
+        function evaluate() {
+            obj.forceCacheUpdate(target);
+            var mesh = obj.getCachedGeom();
+            if (!mesh) {
+                throw new Error("DAZ Studio did not evaluate the fitted mesh.");
+            }
+            return mesh;
+        }
+        var neutral = evaluate(), feet = [];
+        for (var i = 0; i < neutral.getNumVertices() && !(feet[0] && feet[1]); i++) {
+            var point = neutral.getVertex(i);
+            if (point.y < 5 && Math.abs(point.x) > 1) {
+                var side = point.x > 0 ? 0 : 1;
+                feet[side] = [i, point.x];
+            }
+        }
+        // This is the approved stance on the stock G9 rig, not an imported mesh.
+        left.getZRotControl().setValue(6.57);
+        right.getZRotControl().setValue(-6.57);
+        Scene.update();
+        var mesh = evaluate();
+        if (!feet[0] || !feet[1] || mesh.getVertex(feet[0][0]).x - feet[0][1] < 1 ||
+                feet[1][1] - mesh.getVertex(feet[1][0]).x < 1) {
+            throw new Error("The stock skin binding did not apply the female calibration pose.");
+        }
+        var vertices = [], faces = [];
+        for (i = 0; i < mesh.getNumVertices(); i++) {
+            var v = mesh.getVertex(i);
+            vertices.push([v.x, v.y, v.z]);
+        }
+        for (var j = 0; j < mesh.getNumFacets(); j++) {
+            var f = mesh.getFacet(j);
+            var face = [f.vertIdx1, f.vertIdx2, f.vertIdx3];
+            if (f.vertIdx4 >= 0) {
+                face.push(f.vertIdx4);
+            }
+            faces.push(face);
+        }
+        writeResult({vertices: vertices, faces: faces});
+        App.delayedExit();
+    } catch (error) {
+        writeResult({error: String(error)});
+        App.delayedExit(1);
+    }
+}());

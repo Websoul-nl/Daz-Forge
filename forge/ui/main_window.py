@@ -2,14 +2,18 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+import json
 from pathlib import Path
 import re
+from threading import Event
 from typing import Any, Callable
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -17,17 +21,24 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QPushButton,
+    QScrollArea,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from forge.analyzer.inference import infer_metadata
@@ -43,8 +54,16 @@ from forge.analyzer.model_provider import (
     request_model_suggestions,
 )
 from forge.analyzer.review_contract import build_review_contract, contract_to_dict
-from forge.analyzer.source import SourceScan, read_source_file, scan_source
+from forge.analyzer.source import SourceScan, read_source_file, scan_source, source_snapshot
 from forge.analyzer.support import SupportParseError, parse_support_metadata
+from forge.character_conversion.daz_environment import (
+    custom_daz_profile, daz_profiles, merge_libraries, probe_daz_environment,
+)
+from forge.character_conversion.prepare import (
+    ANATOMY_JOIN_RECIPE, FEMALE_ANATOMY_JOIN_RECIPE, ATLAS_PROFILES, SIZES, PrepareCancelled, active_transfer,
+    prepare_transfer, prepared_transfers, resolution_cache,
+)
+from forge.library_setup import check_setup
 from forge.packager.dim import build_dim_package
 from forge.pose_converter.converter import PoseConversionPreset
 from forge.pose_converter.product import build_converted_pose_dim_package
@@ -60,7 +79,9 @@ from forge.ui.delegates import CONTENT_TYPE_OPTIONS, CompactLineEditDelegate, Se
 from forge.ui.pages.dim_packager_page import DimPackagerPage
 from forge.ui.pages.character_conversion_page import CharacterConversionPage
 from forge.ui.pages.pose_converter_page import PoseConverterPage
+from forge.ui.pages.product_page import ProductPage, dropped_product
 from forge.ui.review_model import ReviewTableModel
+from forge.ui.theme import apply_native_frame, heading, set_status_tone, stylesheet
 
 
 class AnalysisWorker(QObject):
@@ -97,6 +118,8 @@ class AnalysisContext:
     scan: SourceScan
     inventory: InventoryResult
     inference: InferenceResult
+    source_selection: str
+    source_snapshot: str
 
 
 class ModelSuggestionDialog(QDialog):
@@ -134,27 +157,237 @@ class ModelSuggestionDialog(QDialog):
         return selected
 
 
-class SettingsDialog(QDialog):
+_ALL_ATLAS_PROFILES = "all"
+
+
+@dataclass(frozen=True)
+class AtlasPreparationResult:
+    size: int
+    requested: tuple[str, ...]
+    completed: dict[str, Path]
+    errors: dict[str, str]
+    stopped: bool
+
+
+class DazSetupWorker(QObject):
+    finished = Signal(object, str)
+
+    def __init__(self, profile):
+        super().__init__()
+        self.profile = profile
+
+    @Slot()
+    def run(self):
+        try:
+            result = probe_daz_environment(self.profile)
+        except (OSError, ValueError, TypeError) as exc:
+            self.finished.emit(None, str(exc))
+        else:
+            self.finished.emit(result, "")
+
+
+class PrepareWorker(QObject):
+    progress = Signal(str)
+    finished = Signal(object)
+
+    def __init__(self, libraries, settings_file, size, stop, profile, studio=None):
+        super().__init__()
+        self.args = libraries, settings_file, size, stop
+        self.profiles = tuple(ATLAS_PROFILES) if profile == _ALL_ATLAS_PROFILES else (profile,)
+        self.studio = studio
+
+    @Slot()
+    def run(self):
+        _, _, size, stop = self.args
+        completed, errors = {}, {}
+        stopped = False
+        total = len(self.profiles)
+        for index, profile in enumerate(self.profiles, 1):
+            if index > 1 and stop.is_set():
+                stopped = True
+                break
+            spec = ATLAS_PROFILES[profile]
+            prefix = f"{index}/{total} | {spec.label}: " if total > 1 else ""
+            self.progress.emit(f"{prefix}Preparing {size // 1024}K atlas...")
+            options = {"studio": self.studio} if self.studio and spec.gender == "Female" else {}
+            try:
+                completed[profile] = prepare_transfer(
+                    *self.args, progress=lambda message: self.progress.emit(prefix + message), profile=profile, **options,
+                )
+            except PrepareCancelled:
+                stopped = True
+                break
+            except Exception as exc:
+                errors[profile] = str(exc)
+        self.finished.emit(AtlasPreparationResult(size, self.profiles, completed, errors, stopped))
+
+
+class SettingsPage(QWidget):
+    prepared = Signal()
+    daz_connected = Signal(object)
+
     def __init__(
         self,
         settings: AppSettings,
         stores: list[StoreSettings],
+        settings_file: Path,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Settings")
-        self.resize(720, 420)
         self._stores = stores
+        self._settings_file = settings_file
+        self._thread = None
+        self._blocked = False
+        self._worker = None
+        self._stop = None
+        self._prep_errors = {}
+        self._setup_thread = self._setup_worker = None
+        self._connection = settings.daz_connection
 
         self.default_daz_library_edit = QLineEdit(settings.default_daz_library)
         self.default_daz_library_edit.setPlaceholderText("Optional clean DAZ test library")
         test_library_tip = (
-            "Optional clean DAZ content library used for package validation and test installs; "
-            "not your main content library."
+            "Optional clean DAZ content library for test installs, not your main content library. "
+            "Forge does not use this setting in the current build."
         )
         self.default_daz_library_edit.setToolTip(test_library_tip)
         self.test_library_label = QLabel("Test library")
         self.test_library_label.setToolTip(test_library_tip)
+        self.content_libraries_list = QListWidget()
+        self.content_libraries_list.addItems(settings.content_libraries)
+        self.content_libraries_list.setMinimumHeight(88)
+        self.content_libraries_list.setMaximumHeight(112)
+        self.add_content_library_button = QPushButton("Add...")
+        self.remove_content_library_button = QPushButton("Remove")
+        self.remove_content_library_button.setEnabled(False)
+        self.add_content_library_button.clicked.connect(self._add_content_library)
+        self.remove_content_library_button.clicked.connect(self._remove_content_library)
+        self.content_libraries_list.currentRowChanged.connect(
+            lambda row: self.remove_content_library_button.setEnabled(row >= 0)
+        )
+        self.check_setup_button = QPushButton("Check Setup")
+        self.check_setup_button.clicked.connect(self._show_setup_report)
+        self.daz_profile = QComboBox()
+        self.daz_profile.setAccessibleName("DAZ Studio instance")
+        self.daz_profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.daz_profile.setMinimumContentsLength(20)
+        profiles = list(daz_profiles())
+        saved_profile = self._connection.profile if self._connection else None
+        self._custom_daz_executable = saved_profile.executable if saved_profile and saved_profile.custom else ""
+        if saved_profile and not saved_profile.custom and saved_profile not in profiles:
+            profiles.append(saved_profile)
+        for profile in profiles:
+            self.daz_profile.addItem(profile.label, profile)
+        self._custom_daz_index = self.daz_profile.count()
+        self.daz_profile.addItem("Custom executable")
+        self.daz_profile.addItem("Manual libraries", None)
+        if saved_profile:
+            self.daz_profile.setCurrentIndex(self._custom_daz_index if saved_profile.custom
+                                             else profiles.index(saved_profile))
+        elif settings.content_libraries:
+            self.daz_profile.setCurrentIndex(self.daz_profile.count() - 1)
+        self.daz_executable = QLineEdit()
+        self.daz_executable.setAccessibleName("DAZ Studio executable")
+        self.daz_executable.setPlaceholderText("Path to the DAZ Studio executable")
+        self.daz_executable.textEdited.connect(self._set_custom_daz_executable)
+        self.daz_executable_browse = QPushButton("Browse...")
+        self.daz_executable_browse.setAccessibleName("Browse for DAZ Studio executable")
+        self.daz_executable_browse.clicked.connect(self._browse_daz_executable)
+        self.daz_status = QLabel()
+        self.daz_status.setWordWrap(True)
+        self.daz_status.setProperty("forgeRole", "muted")
+        self.daz_profile.currentIndexChanged.connect(self._daz_selection_changed)
+        self._daz_selection_changed()
+        self.library_info = QLabel(
+            "<p><b>What to add:</b> DAZ content library roots, the folders that contain "
+            "<code>data</code>, <code>People</code>, or <code>Runtime</code>. Add each root once, "
+            "even if it holds several generations.</p>"
+            "<p><b>Installed products:</b> Forge uses these folders to find the presets, textures, "
+            "and other files referenced by a product DSX.</p>"
+            "<p><b>Starter Essentials:</b> Add the library with Genesis 8 or 8.1 for the source "
+            "figures you work with, and Genesis 9 for G9 skin conversion. "
+            "<b>Prepare Forge</b> uses the selected base meshes and UV sets, plus the matching "
+            "stock Genesis 8 clone for G9. The Genesis 8.1 legacy options also need the "
+            "matching Genesis 8 mesh and UV set.</p>"
+            "<p><b>Optional:</b> Anatomical Elements can be in any listed library. "
+            "<b>Check Setup</b> reports what it finds. Prepare Forge includes the matching "
+            "graft lookup when both source and Genesis 9 assets are installed.</p>"
+        )
+        self.library_info.setTextFormat(Qt.TextFormat.RichText)
+        self.library_info.setWordWrap(True)
+        self.library_info.setFixedWidth(460)
+        self.library_info.setContentsMargins(14, 8, 14, 8)
+        self.library_info_button = QToolButton()
+        self.library_info_button.setAccessibleName("Library requirements")
+        self.library_info_button.setToolTip("Which libraries Forge needs")
+        self.library_info_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.library_info_button.setIconSize(QSize(16, 16))
+        info_icon = _library_info_icon()
+        self.library_info_button.setIcon(info_icon)
+        if info_icon.isNull():
+            self.library_info_button.setText("Info")
+        self.library_info_popup = QMenu(self.library_info_button)
+        help_item = QWidgetAction(self.library_info_popup)
+        help_item.setDefaultWidget(self.library_info)
+        self.library_info_popup.addAction(help_item)
+        self.library_info_button.clicked.connect(self._show_library_info)
+        self.setup_dialog = QDialog(self)
+        self.setup_dialog.setWindowTitle("Setup results")
+        self.setup_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setup_dialog.resize(780, 560)
+        self.setup_report = QTextEdit()
+        self.setup_report.setReadOnly(True)
+        self.setup_report.setAccessibleName("Detected DAZ assets")
+        report_layout = QVBoxLayout(self.setup_dialog)
+        report_layout.setContentsMargins(18, 16, 18, 16)
+        report_layout.addWidget(heading("Setup results"))
+        report_layout.addWidget(self.setup_report, 1)
+        report_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy_report = report_buttons.addButton("Copy Report", QDialogButtonBox.ButtonRole.ActionRole)
+        copy_report.clicked.connect(lambda: QApplication.clipboard().setText(self.setup_report.toPlainText()))
+        report_buttons.rejected.connect(self.setup_dialog.reject)
+        self.setup_dialog.finished.connect(lambda _: self.check_setup_button.setFocus())
+        report_layout.addWidget(report_buttons)
+        self.prepare_profile = QComboBox()
+        self.prepare_profile.setAccessibleName("Atlas base figure and UV layout")
+        for key, profile in ATLAS_PROFILES.items():
+            self.prepare_profile.addItem(profile.label, key)
+        self.prepare_profile.addItem("All profiles", _ALL_ATLAS_PROFILES)
+        self.prepare_profile.setToolTip("All profiles prepares every figure and UV layout at the selected resolution.")
+        self.prepare_size = QComboBox()
+        self.prepare_size.setAccessibleName("Atlas resolution")
+        self.prepare_size.setToolTip("One resolution per profile is enough. The other size is used when this one is unavailable.")
+        for size in SIZES:
+            self.prepare_size.addItem(f"{size // 1024}K", size)
+        self.prepare_size.setCurrentIndex(self.prepare_size.findData(settings.prepared_uv_size))
+        self.prepare_button = QPushButton("Prepare Forge")
+        self.stop_prepare_button = QPushButton("Stop")
+        self.stop_prepare_button.hide()
+        self.stop_prepare_button.clicked.connect(self.stop_prepare)
+        self.prepare_status = QLabel()
+        self.prepare_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.prepare_status.setWordWrap(True)
+        self.atlas_status = QLabel()
+        self.atlas_status.setAccessibleName("Atlas preparation status")
+        self.atlas_status.setWordWrap(True)
+        self.check_prep_button = QPushButton("Check Prep")
+        self.check_prep_button.setToolTip("Show prepared atlases and optional graft status for every profile.")
+        self.check_prep_button.clicked.connect(self._show_atlas_report)
+        self.atlas_info_button = QToolButton()
+        self.atlas_info_button.setAccessibleName("Atlas backup locations")
+        self.atlas_info_button.setToolTip("Atlas and backup locations")
+        self.atlas_info_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.atlas_info_button.setIcon(info_icon)
+        self.atlas_info_button.setIconSize(QSize(16, 16))
+        if info_icon.isNull():
+            self.atlas_info_button.setText("Info")
+        self.atlas_info_button.clicked.connect(self._show_atlas_locations)
+        self.prepare_profile.currentIndexChanged.connect(self._prepare_selection_changed)
+        self.prepare_size.currentIndexChanged.connect(self._prepare_selection_changed)
+        self.save_status = QLabel()
+        self.save_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.save_status.setWordWrap(True)
+        self._show_prepared_status()
         self.dim_downloads_folder_edit = QLineEdit(settings.dim_downloads_folder)
         self.default_output_folder_edit = QLineEdit(settings.default_output_folder)
         self.default_staging_folder_edit = QLineEdit(settings.default_staging_folder)
@@ -171,26 +404,121 @@ class SettingsDialog(QDialog):
 
         self.default_store_combo.currentTextChanged.connect(self._default_store_changed)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        body = QWidget()
+        content = QVBoxLayout(body)
+        content.setContentsMargins(24, 18, 24, 18)
+        content.setSpacing(11)
+        scroll.setWidget(body)
+        layout.addWidget(scroll)
+        content.addWidget(heading("Settings"))
+        content.addWidget(heading("DAZ Studio", section=True))
+        connection_row = QHBoxLayout()
+        connection_row.addWidget(self.daz_profile, 1)
+        connection_row.addWidget(self.check_setup_button)
+        content.addLayout(connection_row)
+        executable_row = QHBoxLayout()
+        executable_label = QLabel("Executable")
+        executable_label.setBuddy(self.daz_executable)
+        executable_row.addWidget(executable_label)
+        executable_row.addWidget(self.daz_executable, 1)
+        executable_row.addWidget(self.daz_executable_browse)
+        content.addLayout(executable_row)
+        content.addWidget(self.daz_status)
+        content.addSpacing(4)
+        prep_heading = QHBoxLayout()
+        prep_heading.addWidget(heading("Genesis 9 atlas preparation", section=True))
+        prep_heading.addStretch(1)
+        prep_heading.addWidget(self.check_prep_button)
+        content.addLayout(prep_heading)
+        prepare = QHBoxLayout()
+        prepare.addWidget(self.prepare_profile)
+        prepare.addWidget(self.prepare_size)
+        prepare.addWidget(self.prepare_button)
+        prepare.addWidget(self.stop_prepare_button)
+        self.prepare_status.setProperty("forgeRole", "muted")
+        prepare.addStretch()
+        content.addLayout(prepare)
+        readiness = QHBoxLayout()
+        readiness.addWidget(self.atlas_status)
+        readiness.addWidget(self.atlas_info_button)
+        readiness.addStretch()
+        content.addLayout(readiness)
+        content.addWidget(self.prepare_status)
+        content.addSpacing(4)
+        content.addWidget(heading("Exports", section=True))
         form = QFormLayout()
         form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(8)
-        form.addRow(self.test_library_label, self._path_row(self.default_daz_library_edit, "Select Test Library"))
-        form.addRow("DIM downloads", self._path_row(self.dim_downloads_folder_edit, "Select DIM Downloads Folder"))
-        form.addRow("Package output", self._path_row(self.default_output_folder_edit, "Select Package Output Folder"))
-        form.addRow("Staging folder", self._path_row(self.default_staging_folder_edit, "Select Staging Folder"))
-        form.addRow("Default store", self.default_store_combo)
-        form.addRow("DIM prefix", self.default_store_prefix_edit)
-        form.addRow("Next product number", self.next_product_number_edit)
-        form.addRow("LM Studio URL", self.lm_studio_base_url_edit)
-        form.addRow("Ollama URL", self.ollama_base_url_edit)
-        form.addRow("", self.preserve_staging_checkbox)
-        layout.addLayout(form, 1)
-        layout.addWidget(buttons)
+        form.addRow("Default output", self._path_row(self.default_output_folder_edit, "Select Default Output Folder"))
+        self._set_field_help(form, self.default_output_folder_edit, "Default destination for new Forge exports.")
+        content.addLayout(form)
+        advanced_button = self.advanced_button = QToolButton()
+        advanced_button.setText("Advanced settings")
+        advanced_button.setCheckable(True)
+        advanced_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        advanced_button.setArrowType(Qt.ArrowType.RightArrow)
+        advanced_panel = QWidget()
+        advanced_panel.hide()
+        advanced = QFormLayout(advanced_panel)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setHorizontalSpacing(12)
+        advanced.setVerticalSpacing(8)
+        advanced_button.toggled.connect(advanced_panel.setVisible)
+        advanced_button.toggled.connect(
+            lambda open_: advanced_button.setArrowType(Qt.ArrowType.DownArrow if open_ else Qt.ArrowType.RightArrow)
+        )
+        manual_heading = QWidget()
+        manual_row = QHBoxLayout(manual_heading)
+        manual_row.setContentsMargins(0, 0, 0, 0)
+        manual_row.addWidget(heading("Manual libraries", section=True))
+        manual_row.addWidget(self.library_info_button)
+        manual_row.addStretch(1)
+        advanced.addRow(manual_heading)
+        advanced.addRow(self._content_libraries_row())
+        advanced.addRow(heading("Packaging", section=True))
+        test_row = self._path_row(self.default_daz_library_edit, "Select Test Library")
+        test_row.setEnabled(False)
+        advanced.addRow(self.test_library_label, test_row)
+        self._set_field_help(advanced, self.default_daz_library_edit, test_library_tip)
+        advanced.addRow("DIM downloads", self._path_row(self.dim_downloads_folder_edit, "Select DIM Downloads Folder"))
+        self._set_field_help(advanced, self.dim_downloads_folder_edit, "Folder where DAZ Install Manager downloads ZIPs.")
+        staging_row = self._path_row(self.default_staging_folder_edit, "Select Staging Folder")
+        staging_row.setEnabled(False)
+        advanced.addRow("Staging folder", staging_row)
+        self._set_field_help(advanced, self.default_staging_folder_edit,
+                             "Reserved for temporary package files. This build uses its own temporary folders.")
+        self.preserve_staging_checkbox.setEnabled(False)
+        self.preserve_staging_checkbox.setToolTip("Not used in this build. Forge cleans up its temporary folders.")
+        advanced.addRow("", self.preserve_staging_checkbox)
+        advanced.addRow("Default store", self.default_store_combo)
+        self._set_field_help(advanced, self.default_store_combo, "Store used when a new package has no original store.")
+        advanced.addRow("DIM prefix", self.default_store_prefix_edit)
+        self._set_field_help(advanced, self.default_store_prefix_edit, "Prefix used in DIM package filenames.")
+        advanced.addRow("Next product number", self.next_product_number_edit)
+        self._set_field_help(advanced, self.next_product_number_edit, "Starting number for locally assigned product IDs.")
+        advanced.addRow(heading("Model providers", section=True))
+        advanced.addRow("LM Studio URL", self.lm_studio_base_url_edit)
+        self._set_field_help(advanced, self.lm_studio_base_url_edit, "Server address for optional LM Studio suggestions.")
+        advanced.addRow("Ollama URL", self.ollama_base_url_edit)
+        self._set_field_help(advanced, self.ollama_base_url_edit, "Server address for optional Ollama suggestions.")
+        content.addWidget(advanced_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        content.addWidget(advanced_panel)
+        content.addStretch()
+        footer = QWidget()
+        footer.setProperty("forgeSurface", "bar")
+        actions = QHBoxLayout(footer)
+        actions.setContentsMargins(24, 9, 24, 9)
+        actions.addWidget(self.save_status, 1)
+        self.revert_button = QPushButton("Revert")
+        self.save_button = QPushButton("Save")
+        self.save_button.setProperty("forgeAction", "primary")
+        actions.addWidget(self.revert_button)
+        actions.addWidget(self.save_button)
+        layout.addWidget(footer)
 
     def to_settings(self) -> AppSettings:
         store_name = self.default_store_combo.currentText().strip()
@@ -209,7 +537,395 @@ class SettingsDialog(QDialog):
             default_daz_library=self.default_daz_library_edit.text().strip(),
             dim_downloads_folder=self.dim_downloads_folder_edit.text().strip(),
             preserve_staging=self.preserve_staging_checkbox.isChecked(),
+            content_libraries=self._content_library_paths(),
+            daz_connection=self._active_daz_connection(),
+            prepared_uv_size=self.prepare_size.currentData(),
         )
+
+    def _content_library_paths(self) -> tuple[str, ...]:
+        return tuple(self.content_libraries_list.item(index).text()
+                     for index in range(self.content_libraries_list.count()))
+
+    def _active_daz_connection(self):
+        return self._connection if self._using_custom_daz() or self.daz_profile.currentData() is not None else None
+
+    def _using_custom_daz(self) -> bool:
+        return self.daz_profile.currentIndex() == self._custom_daz_index
+
+    def _daz_selection_changed(self) -> None:
+        profile = self.daz_profile.currentData()
+        if self._using_custom_daz():
+            path = self._custom_daz_executable
+        else:
+            path = profile.executable if profile else ""
+        if self.daz_executable.text() != path:
+            self.daz_executable.setText(path)
+        self._update_daz_status()
+
+    def _set_custom_daz_executable(self, path: str) -> None:
+        self._custom_daz_executable = path
+        if not self._using_custom_daz():
+            self.daz_profile.setCurrentIndex(self._custom_daz_index)
+        else:
+            self._update_daz_status()
+
+    def _browse_daz_executable(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Locate DAZ Studio", self.daz_executable.text().strip().strip('"'),
+            "DAZ Studio executable (DAZStudio.exe DAZStudio)",
+        )
+        if path:
+            self.daz_executable.setText(path)
+            self._set_custom_daz_executable(path)
+
+    def _custom_daz_linked(self) -> bool:
+        profile = self._connection.profile if self._connection else None
+        return bool(profile and profile.custom
+                    and profile.executable == self._custom_daz_executable.strip().strip('"'))
+
+    def _update_daz_status(self) -> None:
+        profile = self.daz_profile.currentData()
+        custom = self._using_custom_daz()
+        linked = self._custom_daz_linked() if custom else self._connection is not None and self._connection.profile == profile
+        manual = not custom and profile is None
+        self.check_setup_button.setText("Check Setup" if linked or manual else "Connect")
+        if linked:
+            self.daz_status.setText(f"Connected | {len(self._connection.libraries)} mapped libraries")
+        elif manual:
+            self.daz_status.setText("Manual libraries")
+        else:
+            self.daz_status.setText("Not connected")
+
+    @staticmethod
+    def _set_field_help(form: QFormLayout, widget: QWidget, text: str) -> None:
+        widget.setToolTip(text)
+        widget.setAccessibleDescription(text)
+        field = widget if form.labelForField(widget) is not None else widget.parentWidget()
+        label = form.labelForField(field)
+        if label is not None:
+            label.setToolTip(text)
+            label.setAccessibleDescription(text)
+            label.setBuddy(widget)
+
+    def _show_library_info(self) -> None:
+        button = self.library_info_button
+        self.library_info_popup.popup(button.mapToGlobal(button.rect().bottomLeft()))
+
+    def _show_setup_report(self) -> None:
+        if self._setup_thread is not None or self._thread is not None:
+            return
+        profile = self.daz_profile.currentData()
+        if self._using_custom_daz():
+            try:
+                profile = custom_daz_profile(self._custom_daz_executable)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.daz_status.setText(str(exc))
+                self.daz_executable.setFocus()
+                return
+        if profile is None:
+            self._format_setup_report(check_setup(self._content_library_paths()))
+        else:
+            self._format_setup_report("Checking DAZ Studio...")
+            self._setup_thread = thread = QThread(self)
+            self._setup_worker = worker = DazSetupWorker(profile)
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+            worker.finished.connect(self._setup_finished)
+            worker.finished.connect(thread.quit)
+            thread.finished.connect(worker.deleteLater)
+            thread.finished.connect(self._setup_thread_done)
+            thread.finished.connect(thread.deleteLater)
+            self._update_prepare_controls()
+            thread.start()
+        self.setup_dialog.open()
+        apply_native_frame(self.setup_dialog)
+
+    @Slot(object, str)
+    def _setup_finished(self, result, error: str) -> None:
+        if result is None:
+            self._format_setup_report("DAZ Studio check failed:\n" + error)
+            self.daz_status.setText("Check failed | Previous settings kept" if self._connection else "Check failed")
+            return
+        self._connection = result.connection
+        if self._connection.profile.custom:
+            self._custom_daz_executable = self._connection.profile.executable
+            self.daz_executable.setText(self._custom_daz_executable)
+        self._format_setup_report(result.report)
+        self._update_daz_status()
+        self.daz_connected.emit(result.connection)
+
+    @Slot()
+    def _setup_thread_done(self) -> None:
+        self._setup_thread = self._setup_worker = None
+        self._update_prepare_controls()
+
+    def _format_setup_report(self, report: str) -> None:
+        self.setup_report.setPlainText(report)
+        colors = {"found": "#73d6a0", "not found": "#ff8b89", "partial": "#eac56c"}
+        document = self.setup_report.document()
+        cursor = QTextCursor(document)
+        block = document.begin()
+        while block.isValid():
+            label, separator, value = block.text().partition(": ")
+            status = value.partition(" (")[0]
+            if not label.startswith(" ") and (color := colors.get(status.casefold())):
+                start = block.position() + len(label) + len(separator)
+                cursor.setPosition(start)
+                cursor.setPosition(start + len(status), QTextCursor.MoveMode.KeepAnchor)
+                style = QTextCharFormat()
+                style.setForeground(QColor(color))
+                cursor.mergeCharFormat(style)
+            block = block.next()
+        self.setup_report.moveCursor(QTextCursor.MoveOperation.Start)
+
+    def _show_prepared_status(self) -> None:
+        profile = self.prepare_profile.currentData()
+        if profile == _ALL_ATLAS_PROFILES:
+            count = sum(any(active_transfer(self._settings_file, size, key) for size in SIZES)
+                        for key in ATLAS_PROFILES)
+            total = len(ATLAS_PROFILES)
+            text = f"{count} of {total} profiles ready"
+            tone = "ready" if count == total else "review" if count else "missing"
+        else:
+            sizes = [size for size in SIZES if active_transfer(self._settings_file, size, profile)]
+            if not sizes:
+                text, tone = "No atlas prepared for this profile", "missing"
+            else:
+                text = "Ready at " + " and ".join(f"{size // 1024}K" for size in sizes)
+                preferred = self.prepare_size.currentData()
+                if preferred not in sizes:
+                    text += f" (used instead of {preferred // 1024}K)"
+                tone = "ready"
+        self.atlas_status.setText(text)
+        set_status_tone(self.atlas_status, tone)
+
+    def _show_atlas_report(self) -> None:
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("Atlas preparation status")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.resize(740, 395 if not self._prep_errors else 490)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(heading("Atlas preparation status"))
+        note = QLabel("One resolution per profile is enough. Forge uses the other size if the selected one isn't ready.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        table = QTableWidget(len(ATLAS_PROFILES), 3)
+        table.setAccessibleName("Atlas status by profile and resolution")
+        table.setHorizontalHeaderLabels(("Source profile", "2K", "4K"))
+        table.verticalHeader().hide()
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(table, 1)
+        for row, (profile, spec) in enumerate(ATLAS_PROFILES.items()):
+            name = QTableWidgetItem(spec.label)
+            name.setFlags(name.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(row, 0, name)
+            manifests = [active_transfer(self._settings_file, size, profile) for size in SIZES]
+            for column, (size, manifest) in enumerate(zip(SIZES, manifests, strict=True), 1):
+                error = self._prep_errors.get((profile, size), "")
+                label, color, detail = self._atlas_cell(spec, manifest, any(manifests), error)
+                item = QTableWidgetItem(label)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                item.setForeground(QColor(color))
+                item.setToolTip(detail)
+                table.setItem(row, column, item)
+        if self._prep_errors:
+            errors = QTextEdit()
+            errors.setReadOnly(True)
+            errors.setAccessibleName("Preparation failures")
+            errors.setMaximumHeight(128)
+            errors.setPlainText("\n\n".join(f"{ATLAS_PROFILES[key].label}, {size // 1024}K: {error}"
+                                            for (key, size), error in self._prep_errors.items()))
+            layout.addWidget(errors)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        dialog.finished.connect(lambda _: self.check_prep_button.setFocus())
+        layout.addWidget(buttons)
+        dialog.open()
+        apply_native_frame(dialog)
+
+    @staticmethod
+    def _atlas_cell(spec, manifest, other_ready, error):
+        if manifest is None:
+            if error:
+                return "Not prepared", "#efc87d" if other_ready else "#ff8b89", error
+            if other_ready:
+                return "Optional", "#aeb8c5", "Not prepared, but the other resolution is ready."
+            return "Not prepared", "#ff8b89", "Prepare either resolution to use this profile."
+        detail = str(manifest.parent)
+        if error:
+            detail += "\nMost recent prep failed; this previous atlas is still available. " + error
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "Ready", "#76ddba", detail
+        parts = data.get("parts")
+        anatomy = parts.get("Anatomy") if isinstance(parts, dict) else None
+        if not isinstance(anatomy, dict):
+            report = data.get("anatomy")
+            note = report.get("error") if isinstance(report, dict) else None
+            note = note or "No optional Anatomical Elements lookup in this atlas."
+            return "Ready · Skin only", "#76ddba", f"{detail}\n{note}"
+        expected = FEMALE_ANATOMY_JOIN_RECIPE if spec.gender == "Female" else ANATOMY_JOIN_RECIPE
+        file = anatomy.get("file")
+        if (anatomy.get("join_recipe") != expected or not isinstance(file, str) or not file
+                or not (manifest.parent / file).is_file()):
+            return "Ready · AE needs refresh", "#efc87d", f"{detail}\nSkin can be used. Reprepare for the current graft lookup."
+        return "Ready · Skin + AE", "#76ddba", detail
+
+    def _prepare_selection_changed(self) -> None:
+        self.prepare_status.clear()
+        self._show_prepared_status()
+
+    def _show_atlas_locations(self) -> None:
+        profile = self.prepare_profile.currentData()
+        root = resolution_cache(self._settings_file, SIZES[0]).parent.resolve()
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("Atlas backup locations")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.resize(720, 330)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(heading("Atlas backup locations"))
+        info = QTextEdit()
+        info.setReadOnly(True)
+        info.setAccessibleName("Atlas cache and prepared map paths")
+        lines = ["Back up the entire cache folder, not just an individual atlas:", str(root)]
+        profiles = ATLAS_PROFILES if profile == _ALL_ATLAS_PROFILES else (profile,)
+        for key in profiles:
+            lines.extend(("", ATLAS_PROFILES[key].label))
+            for size in SIZES:
+                manifest = active_transfer(self._settings_file, size, key)
+                lines.append(f"{size // 1024}K: {manifest.resolve().parent if manifest else 'Not prepared'}")
+        info.setPlainText("\n".join(lines))
+        layout.addWidget(info, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy_folder = buttons.addButton("Copy Cache Path", QDialogButtonBox.ButtonRole.ActionRole)
+        copy_folder.clicked.connect(lambda: QApplication.clipboard().setText(str(root)))
+        open_folder = buttons.addButton("Open Cache Folder", QDialogButtonBox.ButtonRole.ActionRole)
+        open_folder.setEnabled(root.is_dir())
+        open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(root))))
+        buttons.rejected.connect(dialog.reject)
+        dialog.finished.connect(lambda _: self.atlas_info_button.setFocus())
+        layout.addWidget(buttons)
+        dialog.open()
+        apply_native_frame(dialog)
+
+    def is_running(self) -> bool:
+        return self._thread is not None or self._setup_thread is not None
+
+    def set_blocked(self, value: bool) -> None:
+        self._blocked = value
+        self._update_prepare_controls()
+
+    def _update_prepare_controls(self) -> None:
+        running = self.is_running()
+        enabled = not self._blocked and not running
+        for control in (self.prepare_profile, self.prepare_size, self.prepare_button,
+                        self.daz_profile, self.daz_executable, self.daz_executable_browse, self.check_setup_button,
+                        self.save_button, self.revert_button):
+            control.setEnabled(enabled)
+        self.stop_prepare_button.setVisible(self._thread is not None)
+
+    def start_prepare(self) -> None:
+        if self.is_running() or self._blocked:
+            return
+        if self._using_custom_daz() and self._custom_daz_executable.strip() and not self._custom_daz_linked():
+            self.prepare_status.setText("Connect the selected DAZ Studio executable before preparing atlases.")
+            return
+        self._stop = Event()
+        self._thread = thread = QThread(self)
+        profile = self.prepare_profile.currentData()
+        size = self.prepare_size.currentData()
+        connection = self._active_daz_connection()
+        libraries = merge_libraries(connection.libraries if connection else (), self._content_library_paths())
+        studio = Path(connection.profile.executable) if connection else None
+        self._worker = worker = PrepareWorker(
+            libraries, self._settings_file, size, self._stop, profile, studio,
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self.prepare_status.setText)
+        worker.finished.connect(self._prepared)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._prepare_thread_done)
+        self.stop_prepare_button.setEnabled(True)
+        self.prepare_status.setText("Preparing atlas...")
+        self._update_prepare_controls()
+        thread.start()
+
+    def stop_prepare(self) -> None:
+        if self._stop is not None:
+            self._stop.set()
+            self.stop_prepare_button.setEnabled(False)
+            self.prepare_status.setText("Stopping...")
+
+    @Slot(object)
+    def _prepared(self, result: AtlasPreparationResult) -> None:
+        for profile in result.completed:
+            self._prep_errors.pop((profile, result.size), None)
+        self._prep_errors.update({(profile, result.size): error for profile, error in result.errors.items()})
+        self._show_prepared_status()
+        count, total = len(result.completed), len(result.requested)
+        if result.stopped:
+            message = "Preparation stopped. Previous atlases were kept."
+            if count:
+                message = f"Preparation stopped after {count} of {total} profiles. Completed and previous atlases were kept."
+        elif total > 1:
+            message = f"{count} of {total} profiles prepared at {result.size // 1024}K."
+            if result.errors:
+                message += f" {len(result.errors)} could not be prepared. See Check Prep."
+        elif result.errors:
+            message = next(iter(result.errors.values()))
+        else:
+            path = next(iter(result.completed.values()))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if "Anatomy" in data["parts"]:
+                message = "Base skin, normals and Anatomical Elements are ready."
+            else:
+                message = "Base skin and normals are ready. " + data.get("anatomy", {}).get(
+                    "error", "Matching stock Anatomical Elements were not found.")
+        self.prepare_status.setText(message)
+        if result.completed:
+            self.prepared.emit()
+
+    @Slot()
+    def _prepare_thread_done(self) -> None:
+        self._stop = self._thread = self._worker = None
+        self._update_prepare_controls()
+
+    def _content_libraries_row(self) -> QWidget:
+        row = QWidget()
+        layout = QVBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.add_content_library_button)
+        buttons.addWidget(self.remove_content_library_button)
+        buttons.addStretch(1)
+        layout.addWidget(self.content_libraries_list)
+        layout.addLayout(buttons)
+        return row
+
+    def _add_content_library(self) -> None:
+        current = self.content_libraries_list.currentItem()
+        folder = QFileDialog.getExistingDirectory(self, "Select Content Library", current.text() if current else "")
+        if not folder:
+            return
+        root = str(Path(folder).resolve())
+        for index in range(self.content_libraries_list.count()):
+            if Path(self.content_libraries_list.item(index).text()).expanduser().resolve() == Path(root):
+                self.content_libraries_list.setCurrentRow(index)
+                return
+        self.content_libraries_list.addItem(root)
+        self.content_libraries_list.setCurrentRow(self.content_libraries_list.count() - 1)
+
+    def _remove_content_library(self) -> None:
+        row = self.content_libraries_list.currentRow()
+        if row >= 0:
+            self.content_libraries_list.takeItem(row)
 
     def _path_row(self, edit: QLineEdit, title: str) -> QWidget:
         row = QWidget()
@@ -253,13 +969,16 @@ class MainWindow(QMainWindow):
         run_analysis_synchronously: bool = False,
         output_folder_opener: Callable[[Path], None] | None = None,
         pose_package_builder: Callable[..., Any] | None = None,
+        product_workflow=None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Daz Forge")
+        self.setWindowIcon(QIcon(str(Path(__file__).with_name("assets") / "daz-forge.ico")))
         self.resize(1320, 780)
         self.setAcceptDrops(True)
 
         self._analyzing = False
+        self._active_analysis_source = ""
         self.analysis_thread: QThread | None = None
         self.analysis_worker: AnalysisWorker | None = None
         self.run_analysis_synchronously = run_analysis_synchronously
@@ -269,6 +988,9 @@ class MainWindow(QMainWindow):
         self.token_registry_path = token_registry_path or _default_token_registry_path()
         self.store_catalog = list(load_store_catalog(self.store_catalog_path))
         self._syncing_product_fields = False
+        self._selected_review_source = ""
+        self._pose_name_source: Path | None = None
+        self._pose_auto_name = ""
         self.current_contract: dict[str, Any] = {"rows": [], "warnings": [], "hard_blockers": []}
         self.table_model = ReviewTableModel(self.current_contract)
         self.model_provider_factory = model_provider_factory or self._default_model_provider_factory
@@ -322,10 +1044,6 @@ class MainWindow(QMainWindow):
         self.use_support_button = QPushButton("Use Support")
         self.mark_row_reviewed_button = QPushButton("Mark Row Reviewed")
         self.mark_issue_reviewed_button = QPushButton("Mark Issue Reviewed")
-        self.settings_button = QPushButton("⚙")
-        self.settings_button.setObjectName("settingsButton")
-        self.settings_button.setToolTip("Settings")
-        self.settings_button.setFixedWidth(42)
         self.pose_preset_combo = QComboBox()
         self.pose_preset_combo.addItems([preset.label for preset in PoseConversionPreset])
         self.pose_source_edit = QLineEdit()
@@ -361,7 +1079,7 @@ class MainWindow(QMainWindow):
         self.pose_convert_button.setObjectName("primaryPoseConvertButton")
         self.pose_status_text = QTextEdit()
         self.pose_status_text.setAcceptDrops(False)
-        self.pose_status_text.setPlaceholderText("Conversion status")
+        self.pose_status_text.setPlaceholderText("No conversion run yet")
         self.summary_label = QLabel("No source analyzed")
         self.summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.issue_list = QListWidget()
@@ -386,7 +1104,7 @@ class MainWindow(QMainWindow):
         self.table_view.horizontalHeader().setStretchLastSection(True)
         self.table_view.verticalHeader().setDefaultSectionSize(28)
 
-        self._build_layout()
+        self._build_layout(product_workflow)
         self._connect_signals()
         self._refresh_gather_controls()
         self._update_model_controls()
@@ -397,25 +1115,39 @@ class MainWindow(QMainWindow):
         self.source_edit.setText(str(path))
 
     def _analysis_library_roots(self) -> tuple[Path, ...]:
-        extra = self.app_settings.default_daz_library.strip()
-        return (Path(extra),) if extra and Path(extra).is_dir() else ()
+        return tuple(Path(root).expanduser() for root in self.app_settings.effective_libraries)
+
+    def _review_source_changed(self) -> None:
+        normalized_source = _source_selection(self.source_edit.text())
+        if normalized_source != self._selected_review_source:
+            had_review = bool(self.current_contract.get("source_snapshot"))
+            self._selected_review_source = normalized_source
+            self._clear_dim_review()
+            if had_review:
+                self.statusBar().showMessage("Source changed. Review the new source before building.")
+        self._refresh_gather_controls()
+
+    def _clear_dim_review(self) -> None:
+        self.current_contract = {"rows": [], "warnings": [], "hard_blockers": []}
+        self._populate_product_fields()
+        self._populate_gather_files()
+        self.reviewed_issue_messages.clear()
+        self.table_model.set_contract(self.current_contract)
+        self.summary_label.setText("No source analyzed")
+        self.issue_list.clear()
+        self.show_row_details(-1)
+        self._refresh_gather_controls()
 
     def _refresh_gather_controls(self) -> None:
         source_text = self.source_edit.text().strip()
-        normalized_source = str(Path(source_text).resolve()) if source_text else ""
-        previous_source = getattr(self, "_last_gather_selection", None)
-        if previous_source is not None and previous_source != normalized_source:
-            # Returning to a previous path must require a fresh Gather.
-            self.current_contract.pop("gather_source", None)
-            self.current_contract.pop("gathered_files", None)
-            self.dim_packager_page.set_gathered_files([])
-        self._last_gather_selection = normalized_source
         is_dsx = Path(source_text).suffix.lower() == ".dsx"
         self.gather_button.setVisible(is_dsx)
         self.analyze_button.setVisible(not is_dsx)
-        gathered_source = self.current_contract.get("gather_source", "")
-        is_current = bool(source_text) and gathered_source == str(Path(source_text).resolve())
-        self.build_package_button.setEnabled(not self._analyzing and (not is_dsx or is_current))
+        is_current = (
+            bool(self.current_contract.get("source_snapshot"))
+            and self.current_contract.get("source_selection") == self._selected_review_source
+        )
+        self.build_package_button.setEnabled(not self._analyzing and not self.product_page.is_running() and is_current)
 
     def gather_current_source(self) -> None:
         if self._analyzing:
@@ -424,12 +1156,8 @@ class MainWindow(QMainWindow):
         if source.suffix.lower() != ".dsx":
             self._set_issue_lines(["Select a product DSX file to gather."])
             return
-        # Discard an old successful manifest before attempting a new scan.
-        # A failed Gather must never leave a stale build enabled.
-        self.current_contract.pop("gather_source", None)
-        self.current_contract.pop("gathered_files", None)
-        self.dim_packager_page.set_gathered_files([])
-        self._refresh_gather_controls()
+        self.tabs.setCurrentWidget(self.dim_packager_page)
+        self._clear_dim_review()
         if self.run_analysis_synchronously:
             self._run_analysis_synchronously(source, None)
         else:
@@ -452,6 +1180,8 @@ class MainWindow(QMainWindow):
         if source.suffix.lower() == ".dsx":
             self.gather_current_source()
             return
+        self.tabs.setCurrentWidget(self.dim_packager_page)
+        self._clear_dim_review()
         if self.run_analysis_synchronously:
             self._run_analysis_synchronously(source, None)
         else:
@@ -524,10 +1254,17 @@ class MainWindow(QMainWindow):
             self._set_issue_lines(self._issue_lines())
 
     def dragEnterEvent(self, event) -> None:
+        if self.tabs.currentWidget() is self.product_page:
+            if not self.product_page.is_running() and dropped_product(event) is not None:
+                event.acceptProposedAction()
+            return
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
+        if self.tabs.currentWidget() is self.product_page:
+            self.product_page.dropEvent(event)
+            return
         urls = event.mimeData().urls()
         if not urls:
             return
@@ -539,6 +1276,8 @@ class MainWindow(QMainWindow):
                     self.character_conversion_page.set_source(path)
                     event.acceptProposedAction()
                 return
+            if self._analyzing:
+                return
             if self.tabs.currentWidget() is self.pose_converter_page:
                 self.set_pose_source_path(Path(local_path))
             else:
@@ -547,31 +1286,54 @@ class MainWindow(QMainWindow):
                     self.analyze_current_source()
             event.acceptProposedAction()
 
-    def _build_layout(self) -> None:
+    def _build_layout(self, product_workflow) -> None:
         self.tabs = QTabWidget()
+        self.tabs.setIconSize(QSize(18, 18))
         self.setCentralWidget(self.tabs)
 
+        self.product_page = ProductPage(
+            settings=lambda: self.app_settings,
+            prepared_transfer=self._prepared_transfer,
+            token_registry_path=self.token_registry_path,
+            path_opener=self.output_folder_opener,
+            workflow=product_workflow,
+        )
+        self.tabs.addTab(self.product_page, "Product")
         self.dim_packager_page = DimPackagerPage(self)
         self.detail_layout = self.dim_packager_page.detail_layout
         self.package_action_bar = self.dim_packager_page.package_action_bar
         self.tabs.addTab(self.dim_packager_page, "DIM Packager")
         self.pose_converter_page = PoseConverterPage(self)
         self.tabs.addTab(self.pose_converter_page, "Pose Converters")
-        self.character_conversion_page = CharacterConversionPage(output=self.app_settings.default_output_folder)
+        self.character_conversion_page = CharacterConversionPage(
+            output=self.app_settings.default_output_folder, libraries=self._analysis_library_roots,
+            prepared_transfer=self._prepared_transfer,
+        )
         self.tabs.addTab(self.character_conversion_page, "Character Conversion")
-        self.tabs.setCornerWidget(self.settings_button, Qt.Corner.TopRightCorner)
+        self._add_settings_tab()
+        self.tabs.currentChanged.connect(lambda _: self.statusBar().clearMessage())
 
     def closeEvent(self, event) -> None:
-        if self.character_conversion_page.is_running():
+        if self.settings_page.is_running():
+            self.open_settings()
+            self.settings_page.prepare_status.setText("Wait for the DAZ setup check or atlas preparation to finish.")
+            event.ignore()
+            return
+        if self._analyzing or self.product_page.is_running() or self.character_conversion_page.is_running():
+            self.statusBar().showMessage("Wait for the current operation to finish before closing.")
             event.ignore()
             return
         super().closeEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_native_frame(self)
 
     def _connect_signals(self) -> None:
         self.browse_button.clicked.connect(self._browse_source)
         self.browse_file_button.clicked.connect(self._browse_source_file)
         self.gather_button.clicked.connect(self.gather_current_source)
-        self.source_edit.textChanged.connect(self._refresh_gather_controls)
+        self.source_edit.textChanged.connect(self._review_source_changed)
         self.analyze_button.clicked.connect(self.analyze_current_source)
         self.source_edit.returnPressed.connect(self.analyze_current_source)
         for product_field in (
@@ -599,11 +1361,11 @@ class MainWindow(QMainWindow):
         self.pose_browse_output_button.clicked.connect(self._browse_pose_output)
         self.pose_open_output_button.clicked.connect(self.open_pose_output_folder)
         self.pose_convert_button.clicked.connect(self.build_pose_converter_package)
-        self.pose_source_edit.returnPressed.connect(self._pose_source_entered)
+        self.pose_source_edit.editingFinished.connect(self._pose_source_entered)
         self.pose_preset_combo.currentTextChanged.connect(self._pose_preset_changed)
         self.pose_store_combo.currentTextChanged.connect(self._pose_store_changed)
         self.pose_generate_guid_button.clicked.connect(self.generate_pose_guid)
-        self.settings_button.clicked.connect(self.open_settings)
+        self.product_page.busy_changed.connect(self._refresh_shared_controls)
         self.table_view.selectionModel().currentRowChanged.connect(
             lambda current, previous: self.show_row_details(current.row())
         )
@@ -624,26 +1386,92 @@ class MainWindow(QMainWindow):
             if not file_name.lower().endswith(".dsx"):
                 self.analyze_current_source()
 
-    def create_settings_dialog(self) -> SettingsDialog:
-        return SettingsDialog(self.app_settings, self.store_catalog, self)
+    def create_settings_page(self) -> SettingsPage:
+        page = SettingsPage(self.app_settings, self.store_catalog, self.settings_path, self.tabs)
+        page.save_button.clicked.connect(lambda: self.save_settings_from_page(page))
+        page.revert_button.clicked.connect(self._revert_settings_page)
+        page.prepare_button.clicked.connect(lambda: self._start_preparation(page))
+        page.prepared.connect(self._refresh_prepared_atlas)
+        page.daz_connected.connect(self._save_daz_connection)
+        return page
+
+    @Slot(object)
+    def _save_daz_connection(self, connection) -> None:
+        previous = self.app_settings
+        updated = replace(previous, daz_connection=connection)
+        try:
+            save_settings(self.settings_path, updated)
+        except OSError as exc:
+            self.settings_page.save_status.setText(f"Connection not saved: {exc}")
+            return
+        self.app_settings = updated
+        self._apply_settings_defaults_to_controls(previous)
+
+    def _add_settings_tab(self) -> None:
+        self.settings_page = self.create_settings_page()
+        icon = _settings_icon()
+        index = self.tabs.addTab(self.settings_page, icon, "Settings" if icon.isNull() else "")
+        self.tabs.setTabToolTip(index, "Settings")
+        self.tabs.tabBar().setAccessibleTabName(index, "Settings")
 
     def open_settings(self) -> None:
-        dialog = self.create_settings_dialog()
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.save_settings_from_dialog(dialog)
+        self.tabs.setCurrentWidget(self.settings_page)
 
-    def save_settings_from_dialog(self, dialog: SettingsDialog) -> None:
-        try:
-            previous_settings = self.app_settings
-            self.app_settings = dialog.to_settings()
-        except ValueError as exc:
-            self._analysis_progress(f"Settings not saved: {exc}")
+    def _revert_settings_page(self) -> None:
+        page = self.settings_page
+        if page.is_running():
             return
-        save_settings(self.settings_path, self.app_settings)
+        index = self.tabs.indexOf(page)
+        self.tabs.removeTab(index)
+        page.deleteLater()
+        self._add_settings_tab()
+        self.open_settings()
+
+    def _prepared_transfer(self) -> tuple[Path, ...]:
+        return prepared_transfers(self.settings_path, self.app_settings.prepared_uv_size)
+
+    def _refresh_prepared_atlas(self) -> None:
+        if not self.product_page.is_running():
+            self.product_page.settings_changed(self.app_settings)
+        if not self.character_conversion_page.is_running():
+            self.character_conversion_page.refresh_transfer()
+
+    def _start_preparation(self, page: SettingsPage) -> None:
+        if self.save_settings_from_page(page):
+            page.start_prepare()
+
+    def save_settings_from_page(self, page: SettingsPage) -> bool:
+        if self._analyzing or self.product_page.is_running() or self.character_conversion_page.is_running():
+            page.save_status.setText("Wait for the current operation to finish before saving settings.")
+            return False
+        try:
+            updated = page.to_settings()
+            save_settings(self.settings_path, updated)
+        except (OSError, ValueError) as exc:
+            page.save_status.setText(f"Settings not saved: {exc}")
+            return False
+        previous_settings = self.app_settings
+        self.app_settings = updated
         self._apply_settings_defaults_to_controls(previous_settings)
-        self._analysis_progress(f"Settings saved: {self.settings_path}")
+        page.save_status.setText("Settings saved.")
+        return True
 
     def _apply_settings_defaults_to_controls(self, previous_settings: AppSettings) -> None:
+        self.product_page.settings_changed(previous_settings)
+        character = self.character_conversion_page
+        if character.output.text().strip() in ("", previous_settings.default_output_folder):
+            character.output.setText(self.app_settings.default_output_folder)
+        character.refresh_transfer()
+        pose_source = self.pose_source_edit.text().strip()
+        if pose_source and self.pose_output_edit.text().strip() in (
+            "", str(self._package_output_folder(Path(pose_source), settings=previous_settings)),
+        ):
+            self.pose_output_edit.setText(str(self._package_output_folder(Path(pose_source))))
+        if (
+            previous_settings.effective_libraries != self.app_settings.effective_libraries
+            and Path(self.source_edit.text().strip()).suffix.casefold() == ".dsx"
+        ):
+            self._clear_dim_review()
         if self.pose_store_combo.currentText().strip() in ("", previous_settings.default_store.display_name):
             self.pose_store_combo.setCurrentText(self.app_settings.default_store.display_name)
         if self.pose_store_prefix_edit.text().strip() in ("", previous_settings.default_store.dim_prefix):
@@ -662,15 +1490,23 @@ class MainWindow(QMainWindow):
         self.pose_source_edit.setText(str(source))
         if not self.pose_output_edit.text().strip():
             self.pose_output_edit.setText(str(self._package_output_folder(source)))
-        if not self.pose_product_name_edit.text().strip():
-            self.pose_product_name_edit.setText(_converted_pose_product_name(source, self._selected_pose_preset()))
+        resolved_source = source.resolve()
+        if self._pose_name_source != resolved_source or not self.pose_product_name_edit.text().strip():
+            self._pose_name_source = resolved_source
+            self._suggest_pose_name(source)
         self._refresh_pose_token_assignment()
 
     def _pose_preset_changed(self, _preset_label: str) -> None:
         source_text = self.pose_source_edit.text().strip()
-        if source_text and not self.pose_product_name_edit.text().strip():
-            self.pose_product_name_edit.setText(_converted_pose_product_name(Path(source_text), self._selected_pose_preset()))
-        self._refresh_pose_token_assignment()
+        if source_text:
+            source = Path(source_text)
+            if source.resolve() == self._pose_name_source and self.pose_product_name_edit.text() == self._pose_auto_name:
+                self._suggest_pose_name(source)
+            self.set_pose_source_path(source)
+
+    def _suggest_pose_name(self, source: Path) -> None:
+        self._pose_auto_name = _converted_pose_product_name(source, self._selected_pose_preset())
+        self.pose_product_name_edit.setText(self._pose_auto_name)
 
     def _pose_source_entered(self) -> None:
         source_text = self.pose_source_edit.text().strip()
@@ -693,13 +1529,15 @@ class MainWindow(QMainWindow):
             self.pose_output_edit.setText(folder)
 
     def build_pose_converter_package(self) -> None:
-        if self._analyzing:
+        if self._analyzing or self.product_page.is_running():
             return
         source_text = self.pose_source_edit.text().strip()
         if not source_text:
             self._set_pose_status("No pose product selected.")
             return
         source = Path(source_text)
+        if source.resolve() != self._pose_name_source:
+            self.set_pose_source_path(source)
         output = Path(self.pose_output_edit.text().strip()) if self.pose_output_edit.text().strip() else self._package_output_folder(source)
         self.pose_output_edit.setText(str(output))
         self._refresh_pose_token_assignment()
@@ -715,11 +1553,16 @@ class MainWindow(QMainWindow):
             self.generate_pose_guid()
             self._save_pose_store_to_catalog()
             self._set_pose_status("Converting pose product...")
+            options = {}
+            if (self.pose_package_builder is build_converted_pose_dim_package
+                    and source.suffix.casefold() == ".dsx"):
+                options["source_scan"] = scan_source(source, extra_libraries=self._analysis_library_roots())
             result = self.pose_package_builder(
                 source,
                 output,
                 metadata=self._pose_package_metadata(),
                 preset=self._selected_pose_preset(),
+                **options,
             )
         except Exception as exc:
             self._set_pose_status(f"Pose conversion failed: {exc}")
@@ -936,25 +1779,36 @@ class MainWindow(QMainWindow):
             self._after_warning_resolution()
 
     def build_current_package(self) -> None:
-        if self._analyzing:
-            return
-        source_text_for_gather = self.source_edit.text().strip()
-        if Path(source_text_for_gather).suffix.lower() == ".dsx" and (
-            self.current_contract.get("gather_source") != str(Path(source_text_for_gather).resolve())
-        ):
-            self._set_issue_lines(["Click Gather and review the files before building a DSX package."])
-            return
-        if self.current_contract.get("hard_blockers"):
-            self._set_issue_lines(self._issue_lines() + ["Package build blocked: resolve hard blockers first."])
+        if self._analyzing or self.product_page.is_running():
             return
         source_text = self.source_edit.text().strip()
         if not source_text:
             self._set_issue_lines(["No source selected."])
             return
+        source = Path(source_text)
+        is_dsx = source.suffix.casefold() == ".dsx"
+        retry = "Click Gather again" if is_dsx else "Click Analyze again"
+        reviewed_snapshot = self.current_contract.get("source_snapshot")
+        if not reviewed_snapshot or self.current_contract.get("source_selection") != _source_selection(source_text):
+            action = "Gather" if is_dsx else "Analyze"
+            self._set_issue_lines([f"Click {action} and review the files before building a package."])
+            return
+        try:
+            fresh_scan = scan_source(source, extra_libraries=self._analysis_library_roots())
+            if source_snapshot(fresh_scan) != reviewed_snapshot:
+                subject = "Gathered files have changed" if is_dsx else "Source files have changed"
+                raise ValueError(f"{subject}. {retry} to review before building.")
+        except Exception as exc:
+            self._clear_dim_review()
+            self._set_issue_lines([f"Package build blocked: {exc}"])
+            self._analysis_progress(f"Package build blocked. {retry}.")
+            return
+        if self.current_contract.get("hard_blockers"):
+            self._set_issue_lines(self._issue_lines() + ["Package build blocked: resolve hard blockers first."])
+            return
         product = self.current_contract.setdefault("product", {})
         self._product_metadata_changed()
         self._refresh_product_token_assignment(update_control=True)
-        source = Path(source_text)
         source_identity = source_identity_from_path(source)
         output_store_id = str(product.get("store_id", ""))
         assigned_token = str(product.get("product_token", ""))
@@ -983,12 +1837,6 @@ class MainWindow(QMainWindow):
             return
         self._clear_product_token_warnings("product-token-collision")
         try:
-            fresh_scan = scan_source(source, extra_libraries=self._analysis_library_roots())
-            if fresh_scan.source_kind == "dsx" and (
-                [asdict(item) for item in fresh_scan.gathered_files]
-                != self.current_contract.get("gathered_files")
-            ):
-                raise ValueError("Gathered files have changed. Click Gather again to review before building.")
             self._save_current_store_to_catalog()
             result = build_dim_package(
                 fresh_scan,
@@ -1164,9 +2012,11 @@ class MainWindow(QMainWindow):
         model_name: str,
     ) -> MetadataSuggestionProvider:
         if provider_key == "ollama":
-            return OllamaProvider(model=model_name or "qwen3:4b", timeout_seconds=120)
+            return OllamaProvider(base_url=self.app_settings.ollama_base_url or AppSettings.defaults().ollama_base_url,
+                                  model=model_name or "qwen3:4b", timeout_seconds=120)
         if provider_key == "lm-studio":
-            return LMStudioProvider(model=model_name or "qwen3-4b", timeout_seconds=120)
+            return LMStudioProvider(base_url=self.app_settings.lm_studio_base_url or AppSettings.defaults().lm_studio_base_url,
+                                    model=model_name or "qwen3-4b", timeout_seconds=120)
         raise ValueError(f"Unknown model provider: {provider_key}")
 
     def _run_analysis_synchronously(
@@ -1175,6 +2025,7 @@ class MainWindow(QMainWindow):
         provider: MetadataSuggestionProvider | None,
         show_deterministic: bool = True,
     ) -> None:
+        self._active_analysis_source = _source_selection(str(source))
         self._set_analyzing(True)
         try:
             if provider is None:
@@ -1196,6 +2047,7 @@ class MainWindow(QMainWindow):
         provider: MetadataSuggestionProvider | None,
         show_deterministic: bool = True,
     ) -> None:
+        self._active_analysis_source = _source_selection(str(source))
         self._set_analyzing(True)
         self.summary_label.setText("Analyzing..." if provider is None else "Asking model...")
         self._set_issue_lines(["Analyzing source..." if provider is None else "Asking model..."])
@@ -1221,24 +2073,25 @@ class MainWindow(QMainWindow):
         thread.start()
 
     def _analysis_deterministic_finished(self, contract: dict[str, Any]) -> None:
-        self.set_contract(contract)
+        if contract.get("source_selection") == self._selected_review_source:
+            self.set_contract(contract)
 
     def _analysis_finished(self, contract: dict[str, Any]) -> None:
-        if self._should_merge_model_contract(contract):
-            self._show_model_suggestions(contract)
-        else:
-            self.set_contract(contract)
-        self._set_analyzing(False)
+        if not self._analyzing or contract.get("source_selection") == self._selected_review_source:
+            if self._should_merge_model_contract(contract):
+                self._show_model_suggestions(contract)
+            else:
+                self.set_contract(contract)
+        if self.analysis_thread is None:
+            self._set_analyzing(False)
 
     def _analysis_failed(self, message: str) -> None:
-        if Path(self.source_edit.text().strip()).suffix.lower() == ".dsx":
-            self.current_contract.pop("gather_source", None)
-            self.current_contract.pop("gathered_files", None)
-            self.dim_packager_page.set_gathered_files([])
-        self.summary_label.setText("Analysis failed")
-        self._set_issue_lines([f"Analysis failed: {message}"])
-        self._analysis_progress(f"Analysis failed: {message}")
-        self._set_analyzing(False)
+        if self._active_analysis_source == self._selected_review_source:
+            self.summary_label.setText("Analysis failed")
+            self._set_issue_lines([f"Analysis failed: {message}"])
+            self._analysis_progress(f"Analysis failed: {message}")
+        if self.analysis_thread is None:
+            self._set_analyzing(False)
 
     def _analysis_progress(self, message: str) -> None:
         self.statusBar().showMessage(message)
@@ -1246,6 +2099,14 @@ class MainWindow(QMainWindow):
     def _analysis_thread_finished(self) -> None:
         self.analysis_thread = None
         self.analysis_worker = None
+        self._set_analyzing(False)
+
+    def _refresh_shared_controls(self) -> None:
+        busy = self._analyzing or self.product_page.is_running()
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.settings_page), not busy)
+        self.settings_page.set_blocked(busy)
+        self.pose_convert_button.setEnabled(not busy)
+        self._refresh_gather_controls()
 
     def _set_analyzing(self, analyzing: bool) -> None:
         self._analyzing = analyzing
@@ -1263,9 +2124,8 @@ class MainWindow(QMainWindow):
         self.pose_output_edit.setEnabled(not analyzing)
         self.pose_browse_output_button.setEnabled(not analyzing)
         self.pose_open_output_button.setEnabled(not analyzing)
-        self.pose_convert_button.setEnabled(not analyzing)
         self._update_model_controls()
-        self._refresh_gather_controls()
+        self._refresh_shared_controls()
 
     def _after_warning_resolution(self) -> None:
         self.summary_label.setText(self.summary_text())
@@ -1458,8 +2318,9 @@ class MainWindow(QMainWindow):
         candidate = base / content_root / value if content_root else base / value
         return candidate
 
-    def _package_output_folder(self, source: Path) -> Path:
-        configured = self.app_settings.dim_downloads_folder or self.app_settings.default_output_folder
+    def _package_output_folder(self, source: Path, *, settings: AppSettings | None = None) -> Path:
+        settings = settings or self.app_settings
+        configured = settings.dim_downloads_folder or settings.default_output_folder
         if configured:
             return Path(configured)
         if source.suffix.lower() == ".dsx" and source.parent.name.lower() == "support":
@@ -1497,6 +2358,7 @@ class MainWindow(QMainWindow):
             bool(product.get("model_provider"))
             and bool(self.current_contract.get("rows"))
             and current_product.get("source_path") == product.get("source_path")
+            and self.current_contract.get("source_snapshot") == contract.get("source_snapshot")
         )
 
     def _merge_model_contract(self, model_contract: dict[str, Any]) -> None:
@@ -1564,138 +2426,7 @@ class MainWindow(QMainWindow):
         return product_issues
 
     def _apply_style(self) -> None:
-        self.setStyleSheet(
-            """
-            QMainWindow, QWidget {
-                background: #202124;
-                color: #e8eaed;
-                font-size: 12px;
-            }
-            QLineEdit, QTextEdit, QComboBox {
-                background: #2b2c30;
-                border: 1px solid #46484f;
-                border-radius: 6px;
-                padding: 8px 10px;
-                selection-background-color: #16c4a0;
-            }
-            QComboBox {
-                padding-right: 28px;
-            }
-            QComboBox::drop-down {
-                background: #30343a;
-                border-left: 1px solid #46484f;
-                border-top-right-radius: 6px;
-                border-bottom-right-radius: 6px;
-                width: 26px;
-            }
-            QComboBox::down-arrow {
-                image: none;
-                border-left: 5px solid transparent;
-                border-right: 5px solid transparent;
-                border-top: 6px solid #c9cdd4;
-                margin-right: 8px;
-            }
-            QComboBox QAbstractItemView {
-                background: #2b2c30;
-                border: 1px solid #46484f;
-                color: #e8eaed;
-                selection-background-color: #16c4a0;
-                selection-color: #101214;
-            }
-            QLineEdit[tableEditor="true"], QComboBox[tableEditor="true"] {
-                background: #2b2c30;
-                border: 1px solid #46484f;
-                border-radius: 3px;
-                padding: 0 4px;
-                min-height: 20px;
-                selection-background-color: #16c4a0;
-            }
-            QPushButton {
-                background: #30343a;
-                border: 1px solid #555b64;
-                border-radius: 6px;
-                padding: 8px 14px;
-            }
-            QPushButton:hover {
-                background: #3a3f47;
-            }
-            QPushButton#primaryBuildPackageButton {
-                background: #139a7f;
-                border-color: #20c8a7;
-                color: #ffffff;
-                font-weight: 600;
-            }
-            QPushButton#primaryBuildPackageButton:hover, QPushButton#primaryPoseConvertButton:hover {
-                background: #17b597;
-            }
-            QPushButton#primaryBuildPackageButton:disabled, QPushButton#primaryPoseConvertButton:disabled {
-                background: #2f4f49;
-                border-color: #45645e;
-                color: #aeb8b5;
-            }
-            QPushButton#settingsButton {
-                padding: 6px 10px;
-                font-size: 16px;
-                font-weight: 600;
-            }
-            QPushButton#primaryPoseConvertButton {
-                background: #139a7f;
-                border-color: #20c8a7;
-                color: #ffffff;
-                font-weight: 600;
-            }
-            QTableView, QListWidget, QTextEdit {
-                background: #25262a;
-                alternate-background-color: #2c2d32;
-                border: 1px solid #3f4249;
-                gridline-color: #3b3d43;
-                selection-background-color: #12b892;
-                selection-color: #101214;
-            }
-            QCheckBox {
-                spacing: 8px;
-                padding: 4px;
-            }
-            QHeaderView::section {
-                background: #30323a;
-                color: #e8eaed;
-                border: 0;
-                border-right: 1px solid #46484f;
-                padding: 7px;
-            }
-            QLabel {
-                color: #d7dadf;
-                padding: 2px 0;
-            }
-            QLabel[imageDropZone="true"] {
-                background: #25262a;
-                border: 1px dashed #555b64;
-                border-radius: 6px;
-                color: #aeb4bd;
-                padding: 16px;
-            }
-            QTabWidget::pane {
-                border: 1px solid #3f4249;
-                border-radius: 6px;
-                top: -1px;
-            }
-            QTabBar::tab {
-                background: #2a2d33;
-                border: 1px solid #3f4249;
-                border-bottom: 0;
-                border-top-left-radius: 6px;
-                border-top-right-radius: 6px;
-                color: #c9cdd4;
-                padding: 8px 18px;
-                margin-right: 2px;
-            }
-            QTabBar::tab:selected {
-                background: #202124;
-                color: #ffffff;
-                border-color: #4e535c;
-            }
-            """
-        )
+        self.setStyleSheet(stylesheet())
 
 
 def analyze_source(
@@ -1718,6 +2449,7 @@ def _analyze_source_context(
 ) -> AnalysisContext:
     _report_progress(progress, "Scanning source...")
     scan = scan_source(source, extra_libraries=extra_libraries)
+    snapshot = source_snapshot(scan)
     total_files = len(scan.files)
     _report_progress(progress, f"Scanned {total_files} files")
     _report_progress(progress, f"Classifying files... {total_files} / {total_files}")
@@ -1725,7 +2457,10 @@ def _analyze_source_context(
     smart_content_count = len(inventory.smart_content)
     _report_progress(progress, f"Inferring metadata... {smart_content_count} / {smart_content_count}")
     inference = infer_metadata(scan, inventory)
-    return AnalysisContext(scan=scan, inventory=inventory, inference=inference)
+    return AnalysisContext(
+        scan=scan, inventory=inventory, inference=inference,
+        source_selection=_source_selection(str(source)), source_snapshot=snapshot,
+    )
 
 
 def _request_model_result(
@@ -1749,6 +2484,8 @@ def _build_analysis_payload(
     _report_progress(progress, "Building review grid...")
     contract = build_review_contract(context.scan, context.inventory, context.inference, model_result)
     payload = contract_to_dict(contract)
+    payload["source_selection"] = context.source_selection
+    payload["source_snapshot"] = context.source_snapshot
     if context.scan.source_kind == "dsx":
         payload["gather_source"] = str(Path(context.scan.source_path).resolve())
         payload["gathered_files"] = [asdict(entry) for entry in context.scan.gathered_files]
@@ -2003,6 +2740,52 @@ def _convert_pose_product_name_for_preset(name: str, preset: PoseConversionPrese
 
 def _default_store_catalog_path() -> Path:
     return Path(__file__).resolve().parents[2] / "config" / "stores.json"
+
+
+def _source_selection(value: str) -> str:
+    value = value.strip()
+    return str(Path(value).resolve()) if value else ""
+
+
+def _settings_icon() -> QIcon:
+    # Lucide Settings icon.
+    svg = b"""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+        stroke="#e8eaed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08
+        a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09
+        a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20
+        a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08
+        a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.72v-.51
+        a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08
+        a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+      <circle cx="12" cy="12" r="3"/>
+    </svg>
+    """
+    return _svg_icon(svg)
+
+
+def _library_info_icon() -> QIcon:
+    # Lucide Info icon.
+    return _svg_icon(b"""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+        stroke="#e8eaed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+    </svg>
+    """)
+
+
+def _svg_icon(svg: bytes) -> QIcon:
+    renderer = QSvgRenderer(svg)
+    if not renderer.isValid():
+        return QIcon()
+    pixmap = QPixmap(36, 36)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
 
 
 def _default_settings_path() -> Path:

@@ -59,16 +59,21 @@ def parse_dson_asset_info(data: bytes) -> DsonAssetInfo:
     )
 
 
-def _decode_dson_bytes(data: bytes) -> str:
-    payload = _decompress_dson_bytes(data)
+def _decode_dson_bytes(data: bytes, *, max_size: int | None = None) -> str:
+    payload = _decompress_dson_bytes(data, max_size=max_size)
+    if max_size is not None and len(payload) > max_size:
+        raise DsonParseError("Preset exceeds the inspection size limit.")
     try:
         return payload.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise DsonParseError(f"DSON data is not UTF-8: {exc}") from exc
 
 
-def _decompress_dson_bytes(data: bytes) -> bytes:
+def _decompress_dson_bytes(data: bytes, *, max_size: int | None = None) -> bytes:
     if data.startswith(b"\x1f\x8b"):
+        if max_size is not None:
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+                return stream.read(max_size + 1)
         return gzip.decompress(data)
 
     stream = io.BytesIO(data)
@@ -78,6 +83,8 @@ def _decompress_dson_bytes(data: bytes) -> bytes:
             names = [info.filename for info in archive.infolist() if not info.is_dir()]
             if len(names) != 1:
                 raise DsonParseError("Zip-wrapped DSON must contain exactly one file.")
+            if max_size is not None and archive.getinfo(names[0]).file_size > max_size:
+                raise DsonParseError("Preset exceeds the inspection size limit.")
             return archive.read(names[0])
 
     return data

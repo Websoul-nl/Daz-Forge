@@ -140,7 +140,7 @@ def test_rebuild_removes_legacy_json_sidecar(tmp_path: Path) -> None:
     old_report = original.zip_path.with_suffix(".report.json")
     old_report.write_text('{"old":true}', encoding="utf-8")
 
-    result = build_dim_package(scan_source(source), contract, output)
+    result = build_dim_package(scan_source(source), contract, output, overwrite=True)
 
     assert result.zip_path == original.zip_path
     assert not old_report.exists()

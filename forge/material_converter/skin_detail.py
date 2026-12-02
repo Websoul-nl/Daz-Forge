@@ -32,9 +32,13 @@ _NATIVE_MAPS = {
     },
     SkinProfile.MASCULINE: {**_SHARED_MAPS, "Body": "Genesis9_BodyM_NM_1002.jpg"},
 }
+_MALE_GRAFT_MAPS = {
+    False: "Genesis9_GensM01_NM_1001.jpg",
+    True: "Genesis9_GensM02_NM_1001.jpg",
+}
 NATIVE_DETAIL_DEPENDENCIES = frozenset(
     (_DETAIL_ROOT + filename).removeprefix("/")
-    for maps in _NATIVE_MAPS.values() for filename in maps.values()
+    for maps in (*_NATIVE_MAPS.values(), _MALE_GRAFT_MAPS) for filename in maps.values()
 )
 
 
@@ -55,6 +59,17 @@ def _native_channels(filename: str) -> dict[str, dict[str, Any]]:
         "Detail Vertical Offset": {"value": 0},
         "Detail Specular Roughness Mult": {"value": 1, "image_file": None},
     }
+
+
+def native_graft_detail(*, female: bool, uncircumcised: bool | None) -> dict:
+    """Select only known stock G9 detail atlases for the fitted graft."""
+    if female:
+        filename = _NATIVE_MAPS[SkinProfile.FEMININE]["Genitalia"]
+    elif type(uncircumcised) is bool:
+        filename = _MALE_GRAFT_MAPS[uncircumcised]
+    else:
+        return {}
+    return _native_channels(filename)
 
 
 NATIVE_DETAIL_CHANNELS = frozenset(_native_channels(""))

@@ -1,9 +1,10 @@
 from pathlib import Path
 
+import numpy as np
 import pytest
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtGui import QColor, QColorSpace, QImage, QImageWriter
 
-from forge.material_converter.texture_export import export_color_jpeg
+from forge.material_converter.texture_export import export_color_jpeg, write_texture_png
 
 
 def source_image(path: Path, alpha: int = 255) -> bytes:
@@ -44,3 +45,33 @@ def test_jpeg_can_drop_explicit_binary_uv_coverage_alpha(tmp_path):
     dest = tmp_path / "color.jpg"
     export_color_jpeg(source, dest, uv_coverage_alpha=True)
     assert not QImage(str(dest)).hasAlphaChannel()
+
+
+@pytest.mark.parametrize(("gray", "opaque", "srgb", "color_type"), [
+    (True, True, False, 0), (True, False, False, 4), (False, True, False, 2), (False, False, True, 6),
+])
+def test_compact_png_preserves_16_bit_rgb_and_alpha(tmp_path, gray, opaque, srgb, color_type):
+    height, width = 131, 127
+    rgba = np.empty((height, width, 4), dtype=np.uint16)
+    rgba[..., :3] = np.arange(width, dtype=np.uint16)[None, :, None] * 171 + 7
+    if not gray:
+        rgba[..., 2] += 128
+    rgba[..., 3] = 65535 if opaque else np.arange(height, dtype=np.uint16)[:, None] * 397
+    legacy = tmp_path / "legacy.png"
+    writer = QImageWriter(str(legacy), b"png")
+    writer.setCompression(10)
+    image = QImage(rgba.data, width, height, rgba.strides[0], QImage.Format.Format_RGBA64)
+    assert writer.write(image)
+
+    out = tmp_path / "compact.png"
+    profile = QColorSpace(QColorSpace.NamedColorSpace.SRgb) if srgb else None
+    write_texture_png(out, rgba, color_space=profile)
+    with out.open("rb") as file:
+        assert file.read(26)[24:26] == bytes((16, color_type))
+    loaded = QImage(str(out))
+    if srgb:
+        assert loaded.colorSpace() == profile
+    loaded = loaded.convertToFormat(QImage.Format.Format_RGBA64)
+    values = np.frombuffer(loaded.constBits(), np.uint16).reshape(height, width, 4)
+    np.testing.assert_array_equal(values, rgba)
+    assert out.stat().st_size < legacy.stat().st_size / 4

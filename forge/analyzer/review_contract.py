@@ -3,13 +3,13 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
 from typing import Any
-from urllib.parse import unquote
 
 from forge.analyzer.inference import AssetSuggestion, InferenceResult
+from forge.analyzer.installed import scan_support_hints, scan_support_metadata
 from forge.analyzer.inventory import InventoryResult
 from forge.analyzer.model_provider import ModelAssetSuggestion, ModelSuggestionResult
-from forge.analyzer.source import SourceScan, read_source_file
-from forge.analyzer.support import SupportAssetHint, SupportParseError, parse_support_metadata
+from forge.analyzer.source import SourceScan
+from forge.analyzer.support import SupportAssetHint
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,7 @@ class ProductReviewSummary:
     product_token: str = ""
     global_id: str = ""
     product_image: str = ""
+    vendor: str = ""
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,8 @@ class FinalMetadataFields:
     compatibility_base: str = ""
     compatibilities: tuple[str, ...] = ()
     editable: bool = True
+    audience: str = ""
+    userwords: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,7 @@ def _build_product_summary(
         product_token=support_product.product_token if support_product is not None else "",
         global_id=support_product.global_id if support_product is not None else "",
         product_image=_support_product_image(scan),
+        vendor=support_product.vendor if support_product is not None else "",
     )
 
 
@@ -162,17 +166,7 @@ def _source_product_name(scan: SourceScan) -> str:
 
 
 def _support_product_metadata(scan: SourceScan):
-    for source_file in scan.files:
-        path = PurePosixPath(source_file.content_path)
-        if len(path.parts) < 3 or path.parts[0].lower() != "runtime" or path.parts[1].lower() != "support":
-            continue
-        if path.suffix.lower() != ".dsx":
-            continue
-        try:
-            return parse_support_metadata(read_source_file(scan, source_file))
-        except SupportParseError:
-            continue
-    return None
+    return next(scan_support_metadata(scan), None)
 
 
 def _support_product_image(scan: SourceScan) -> str:
@@ -181,6 +175,9 @@ def _support_product_image(scan: SourceScan) -> str:
         for source_file in scan.files
         if _is_support_image(source_file.content_path)
     }
+    if scan.source_kind == "dsx":
+        stem = PurePosixPath(scan.source_path.replace("\\", "/")).stem.casefold()
+        return support_images.get("runtime/support/" + stem, "")
     for source_file in scan.files:
         path = PurePosixPath(source_file.content_path)
         if len(path.parts) < 3 or path.parts[0].lower() != "runtime" or path.parts[1].lower() != "support":
@@ -225,6 +222,8 @@ def _build_asset_row(
         if prefer_support and support else asset.compatibility_base,
         compatibilities=(support.compatibilities or asset.compatibilities)
         if prefer_support and support else asset.compatibilities,
+        audience=support.audience if support else "",
+        userwords=support.userwords if support else (),
     )
     return ReviewAssetRow(
         path=asset.path,
@@ -303,29 +302,7 @@ def _model_suggestions_by_path(model_result: ModelSuggestionResult | None) -> di
 
 
 def _support_hints_by_path(scan: SourceScan) -> dict[str, SupportAssetHint]:
-    hints: dict[str, SupportAssetHint] = {}
-    for source_file in scan.files:
-        path = PurePosixPath(source_file.content_path)
-        if len(path.parts) < 3 or path.parts[0].lower() != "runtime" or path.parts[1].lower() != "support":
-            continue
-        if path.suffix.lower() != ".dsx":
-            continue
-        try:
-            support = parse_support_metadata(read_source_file(scan, source_file))
-        except SupportParseError:
-            continue
-        for hint in support.assets:
-            normalized = _normalize_support_path(hint.path)
-            if normalized:
-                hints[normalized] = hint
-    return hints
-
-
-def _normalize_support_path(path: str) -> str:
-    normalized = unquote(path.replace("\\", "/")).lstrip("/")
-    if not normalized:
-        return ""
-    return PurePosixPath(normalized).as_posix()
+    return dict(scan_support_hints(scan))
 
 
 def _json_value(value: Any) -> Any:

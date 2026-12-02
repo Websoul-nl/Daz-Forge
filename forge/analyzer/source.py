@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 import stat
 from typing import Iterable
 from zipfile import ZipFile
+
+from forge.analyzer.scan_progress import ScanControl
+from forge.analyzer.support import SupportAssetHint, SupportMetadata
 
 
 DAZ_ROOTS = frozenset(
@@ -20,6 +24,7 @@ DAZ_ROOTS = frozenset(
         "light presets",
         "lights",
         "people",
+        "presets",
         "props",
         "render presets",
         "runtime",
@@ -72,17 +77,46 @@ class SourceScan:
     warnings: tuple[str, ...] = ()
     hard_errors: tuple[str, ...] = ()
     gathered_files: tuple[GatheredFile, ...] = ()
+    support_metadata: SupportMetadata | None = None
+    declared_hints: tuple[tuple[str, SupportAssetHint], ...] = ()
 
 
-def scan_source(path: Path, extra_libraries: Iterable[Path] = ()) -> SourceScan:
+def source_snapshot(scan: SourceScan, *, control: ScanControl | None = None) -> str:
+    """Fingerprint a review's source and on-disk files without loading textures into memory."""
+    digest = sha256()
+    def add(parts):
+        digest.update(repr(parts).encode("utf-8", errors="surrogatepass"))
+        digest.update(b"\0")
+
+    source = Path(scan.source_path).resolve()
+    add((scan.source_kind, str(source)))
+    if scan.source_kind in {"zip", "dsx"}:
+        info = source.stat()
+        add((info.st_size, info.st_mtime_ns, info.st_ino))
+        if scan.source_kind == "dsx":
+            digest.update(source.read_bytes())
+    for checked, file in enumerate(scan.files):
+        if control:
+            control.report("Verifying inventory", checked, "files checked", total=len(scan.files))
+        add((file.content_path, file.source_path))
+        if scan.source_kind != "zip":
+            path = Path(file.source_path) if scan.source_kind == "dsx" else source / file.source_path
+            info = path.stat()
+            add((info.st_size, info.st_mtime_ns, info.st_ino))
+    if control:
+        control.report("Verifying inventory", len(scan.files), "files checked", total=len(scan.files), force=True)
+    return digest.hexdigest()
+
+
+def scan_source(path: Path, extra_libraries: Iterable[Path] = (), *, control: ScanControl | None = None) -> SourceScan:
     source = Path(path)
     if source.is_dir():
         return _scan_folder(source)
     if source.is_file() and source.suffix.lower() == ".zip":
-        return _scan_zip(source)
+        return _scan_zip(source, control)
     if source.is_file() and source.suffix.lower() == ".dsx":
         from forge.analyzer.gather import gather_dsx
-        return gather_dsx(source, extra_libraries)
+        return gather_dsx(source, extra_libraries, control=control)
     raise SourceScanError(f"Source must be a folder, zip or product DSX file: {source}")
 
 
@@ -117,17 +151,28 @@ def _scan_folder(path: Path) -> SourceScan:
         raise
 
 
-def _scan_zip(path: Path) -> SourceScan:
+def _scan_zip(path: Path, control: ScanControl | None = None) -> SourceScan:
+    if control:
+        control.report("Reading ZIP directory", 0, "archive entries checked")
     with ZipFile(path) as archive:
         names = []
-        for info in archive.infolist():
+        members = archive.infolist()
+        for checked, info in enumerate(members):
+            if control:
+                control.report("Checking ZIP contents", checked, "archive entries checked", total=len(members))
             if info.is_dir():
                 continue
             if stat.S_ISLNK(info.external_attr >> 16):
                 raise SourceScanError(f"Archive contains a symbolic-link entry: {info.filename}")
             names.append(_validate_archive_member(info.filename))
         names.sort()
-    return _build_scan("zip", str(path), names)
+    if control:
+        control.check()
+    scan = _build_scan("zip", str(path), names)
+    if control:
+        control.report("Checking ZIP contents", len(members), "archive entries checked", total=len(members),
+                       resolved=len(scan.files), force=True)
+    return scan
 
 
 def _build_scan(source_kind: str, source_path: str, source_names: list[str]) -> SourceScan:

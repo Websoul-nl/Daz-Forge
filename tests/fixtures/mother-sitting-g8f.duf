@@ -1,0 +1,18 @@
+{
+  "file_version": "0.6.1.0",
+  "asset_info": {
+    "id": "/People/Genesis%208%20Female/Poses/Test%20Poses/Mother%20Sitting.duf",
+    "type": "preset_pose",
+    "contributor": {"author": "Websoul"}
+  },
+  "scene": {
+    "animations": [
+      {"url": "name://@selection/hip:?translation/y/value", "keys": [[0, -34.69854]]},
+      {"url": "name://@selection/lShin:?rotation/x/value", "keys": [[0, 100]]},
+      {"url": "name://@selection/rThighBend:?rotation/x/value", "keys": [[0, -96]]},
+      {"url": "name://@selection/lForearmBend:?rotation/y/value", "keys": [[0, -56.68421]]},
+      {"url": "name://@selection/abdomenLower:?rotation/x/value", "keys": [[0, 20]]},
+      {"url": "name://@selection/lSmallToe4_2:?rotation/x/value", "keys": [[0, 0]]}
+    ]
+  }
+}

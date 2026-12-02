@@ -9,7 +9,7 @@ from typing import Any
 from zipfile import BadZipFile, LargeZipFile
 
 from forge.analyzer.source import SourceScanError, read_source_file, scan_source
-from forge.analyzer.support import SupportParseError, parse_support_metadata
+from forge.analyzer.support import SupportMetadata, SupportParseError, parse_support_metadata
 
 
 class ProductTokenRegistryError(ValueError):
@@ -271,6 +271,22 @@ def resolve_product_token(
     )
 
 
+def support_source_identity(metadata: SupportMetadata) -> SourceProductIdentity | None:
+    normalized_token = _normalize_token(metadata.product_token)
+    normalized_store = _normalize_identity_part(metadata.store_id)
+    normalized_name = _normalize_identity_part(metadata.product_name)
+    if not ((normalized_store and normalized_token) or normalized_name):
+        return None
+    return SourceProductIdentity(
+        source_key=_support_source_key(
+            normalized_store=normalized_store, normalized_token=normalized_token, normalized_name=normalized_name,
+        ),
+        source_store_id=metadata.store_id,
+        source_product_token=normalized_token,
+        source_product_name=metadata.product_name,
+    )
+
+
 def source_identity_from_path(source: Path) -> SourceProductIdentity:
     path = Path(source)
     # A DSX is already the authoritative identity document. Do not recursively
@@ -280,21 +296,8 @@ def source_identity_from_path(source: Path) -> SourceProductIdentity:
             metadata = parse_support_metadata(path.read_bytes())
         except (OSError, SupportParseError):
             metadata = None
-        if metadata is not None:
-            normalized_token = _normalize_token(metadata.product_token)
-            normalized_store = _normalize_identity_part(metadata.store_id)
-            normalized_name = _normalize_identity_part(metadata.product_name)
-            if (normalized_store and normalized_token) or normalized_name:
-                return SourceProductIdentity(
-                    source_key=_support_source_key(
-                        normalized_store=normalized_store,
-                        normalized_token=normalized_token,
-                        normalized_name=normalized_name,
-                    ),
-                    source_store_id=metadata.store_id,
-                    source_product_token=normalized_token,
-                    source_product_name=metadata.product_name,
-                )
+        if metadata is not None and (identity := support_source_identity(metadata)) is not None:
+            return identity
     try:
         scan = scan_source(path)
     except (SourceScanError, OSError, BadZipFile, LargeZipFile):
@@ -309,20 +312,8 @@ def source_identity_from_path(source: Path) -> SourceProductIdentity:
                 metadata = parse_support_metadata(read_source_file(scan, source_file))
             except (OSError, BadZipFile, LargeZipFile, SupportParseError):
                 continue
-            normalized_token = _normalize_token(metadata.product_token)
-            normalized_store = _normalize_identity_part(metadata.store_id)
-            normalized_name = _normalize_identity_part(metadata.product_name)
-            if (normalized_store and normalized_token) or normalized_name:
-                return SourceProductIdentity(
-                    source_key=_support_source_key(
-                        normalized_store=normalized_store,
-                        normalized_token=normalized_token,
-                        normalized_name=normalized_name,
-                    ),
-                    source_store_id=metadata.store_id,
-                    source_product_token=normalized_token,
-                    source_product_name=metadata.product_name,
-                )
+            if (identity := support_source_identity(metadata)) is not None:
+                return identity
 
     fallback_name = path.stem if path.is_file() and path.suffix.lower() == ".zip" else path.name
     return SourceProductIdentity(

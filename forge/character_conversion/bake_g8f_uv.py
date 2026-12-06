@@ -213,6 +213,23 @@ def bake(inputs):
             ae = {"error": str(exc)}
             _status(f"Anatomical Elements not prepared: {exc}")
         (payload / "anatomy-report.json").write_text(json.dumps(ae), encoding="utf-8")
+    if cross_paths := inputs.get("female_on_male"):
+        from forge.character_conversion.bake_welded_female import bake_registered_female
+
+        _status("Calibrating the Genesis 8.1 female graft for the male body...")
+        try:
+            grafts = [read_dson(Path(cross_paths[f"{side}_{kind}"]))[key][0]
+                      for side in ("source", "target")
+                      for kind, key in (("geometry", "geometry_library"), ("uv", "uv_set_library"))]
+            reference = [read_dson(Path(cross_paths[f"reference_{kind}"]))[key][0]
+                         for kind, key in (("geometry", "geometry_library"), ("uv", "uv_set_library"))]
+            fit = female_fit_vertices(Path(cross_paths["female_fit"]), dst_geo)
+            cross = bake_registered_female(payload / "female_on_male_uv.npz", size, src_geo, src_uv, dst_geo, dst_uv,
+                                           fit, dst_coords, grafts, reference)
+        except (ValueError, OSError, KeyError, RuntimeError, IndexError) as exc:
+            cross = {"error": str(exc)}
+            _status(f"Female graft for the male body not prepared: {exc}")
+        (payload / "female-on-male-report.json").write_text(json.dumps(cross), encoding="utf-8")
     slots = DONORS if profile.generation == "G8" else {zone: slot for slot, zone in profile.slots.items()}
     slot_count = max(slots.values())
     capacity = 8 if slot_count < 8 else 16

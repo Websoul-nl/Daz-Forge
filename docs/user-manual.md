@@ -177,9 +177,21 @@ The fit is temporary and is not included in exports. If the matching
 Anatomical Elements are not installed, preparation still builds skin and normals.
 If DAZ Studio cannot complete the fit, Forge keeps the previous atlas active.
 Re-prepare older female atlases to use the fitted, welded mapping.
+Exports using the fitted female atlas or the registered female-for-male
+atlas also align the inner and outer folds. Base color, translucency,
+ambient occlusion, and first-lobe roughness use the product's own maps
+without changing the fitted UVs or the graft's join to the body.
+Already prepared fitted and registered atlases do not need to be rebuilt
+for this correction; re-export the materials.
 Re-prepare older male atlases to use the stock welded rim, fold alignment,
 and internal UV join correction at 2K or 4K. These corrections use each
 product's own maps and preserve the color variation away from the joins.
+For a product such as Pablo with a female graft option for Genesis 8.1
+Male, prepare its Genesis 8.1 Male UV profile again with the stock
+**Genesis 8 Female AE**, **Genesis 8.1 Female Genitalia for Male**, and
+**Genesis 9 Female AE** assets available. Forge evaluates the regular
+female fit and registers it to the stock graft for male. It preserves
+the outer weld and does not change the existing male graft mapping.
 Conversion packages material presets and textures, not DAZ
 geometry. Fit the matching native G9 graft, apply the converted skin, then
 apply the AE preset. Missing assets, custom UVs and unsupported map

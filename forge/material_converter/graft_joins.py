@@ -1,6 +1,7 @@
 """Local color and lighting continuity at the stock G9 male graft UV split."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -11,6 +12,100 @@ from .uv_seams import boundary_lookup
 INTERNAL_CHANNELS = frozenset({
     "diffuse", "Translucency Color", "Ambient Occlusion Weight", "Specular Lobe 1 Roughness",
 })
+
+
+@dataclass(frozen=True)
+class FittedJoin:
+    coverage: np.ndarray
+    blocks: np.ndarray
+    radius: int
+    texels: tuple[np.ndarray, np.ndarray]
+    uv: np.ndarray
+    weight: np.ndarray
+
+
+def fitted_weld_weights(coverage, mapped):
+    """Keep the original seam and padding, then fade into the registered fit."""
+    size = len(coverage)
+    margin, fade = max(1, size // 128), max(1, size // 64)
+    mix = np.zeros(coverage.shape, np.uint16)
+    mix[mapped & ~coverage] = 65535
+    remaining = coverage.copy()
+    for depth in range(margin + fade):
+        inner = np.zeros_like(remaining)
+        inner[1:-1, 1:-1] = (remaining[1:-1, 1:-1] & remaining[:-2, 1:-1] & remaining[2:, 1:-1]
+                              & remaining[1:-1, :-2] & remaining[1:-1, 2:])
+        if depth < margin:
+            alpha = 1
+        else:
+            t = (margin + fade - depth) / (fade + 1)
+            alpha = t*t*(3 - 2*t)
+        mix[remaining & ~inner] = round(alpha * 65535)
+        remaining = inner
+        if not remaining.any():
+            break
+    return mix
+
+
+def _block_sum(values, blocks):
+    rows = np.add.reduceat(values, blocks, axis=0, dtype=np.float32)
+    return np.add.reduceat(rows, blocks, axis=1, dtype=np.float32)
+
+
+def _box_sum(values, radius):
+    padding = ((radius + 1, radius),) * 2 + ((0, 0),) * (values.ndim - 2)
+    integral = np.pad(values, padding).cumsum(axis=0, dtype=np.float64).cumsum(axis=1)
+    width = 2 * radius + 1
+    return integral[width:, width:] - integral[:-width, width:] - integral[width:, :-width] + integral[:-width, :-width]
+
+
+def prepare_fitted_join(ids, coverage, *, body_slot):
+    """Find a narrow mixed-donor band, excluding the actual UV island rim."""
+    from .atlas import sample
+
+    coverage = coverage & (ids != 0)
+    size = len(ids)
+    stride = max(1, round(size / 512))
+    blocks = np.arange(0, size, stride)
+    radius = max(1, round(size / (80 * stride)))
+    count = _block_sum(coverage, blocks)
+    counts = _box_sum(count, radius)
+    body = _box_sum(_block_sum(coverage & (ids == body_slot), blocks), radius)
+    fraction = np.divide(body, counts, out=np.zeros_like(body), where=counts > 0)
+    weight = smooth(np.minimum(fraction, 1 - fraction) / .4)
+
+    # Reserve several full blocks for the weld and its texture filtering.
+    widths = np.diff(np.append(blocks, size))
+    full = count == widths[:, None] * widths
+    guard = max(2, round(size / (100 * stride))) + 2
+    safe = _box_sum(full, guard) == (2 * guard + 1)**2
+    weight *= _box_sum(safe, 1) / 9
+
+    axis = np.arange(size) // stride
+    nearby = _box_sum(weight > 0, 1) > 0
+    y, x = np.nonzero(coverage & nearby[axis[:, None], axis])
+    uv = (np.column_stack((x, y)).astype(np.float32) + .5) / (stride * len(blocks))
+    opacity = sample(weight.astype(np.float32)[..., None], uv).astype(np.float32)
+    keep = opacity[:, 0] > 0
+    return FittedJoin(coverage, blocks, radius, (y[keep], x[keep]), uv[keep], opacity[keep])
+
+
+def blend_fitted_join(pixels, field):
+    """Feather the baked RGB across the donor transition, preserving coverage."""
+    from .atlas import sample
+
+    y, x = field.texels
+    if not len(x):
+        return
+    blocks = field.blocks
+    coarse = np.empty((len(blocks), len(blocks), 4), dtype=np.float32)
+    for i, (start, end) in enumerate(zip(blocks, np.append(blocks[1:], len(pixels)), strict=True)):
+        summed = np.where(field.coverage[start:end, :, None], pixels[start:end], 0).sum(axis=0)
+        coarse[i] = np.add.reduceat(summed, blocks, axis=0)
+    low = sample(_box_sum(coarse, field.radius).astype(np.float32), field.uv)
+    rgb = np.divide(low[:, :3], low[:, 3:4], out=np.zeros_like(low[:, :3]), where=low[:, 3:4] > 0)
+    alpha = pixels[y, x, 3:4]
+    pixels[y, x, :3] = pixels[y, x, :3] * (1 - field.weight) + rgb * field.weight * alpha
 
 
 def smooth(value):

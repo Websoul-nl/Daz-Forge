@@ -58,12 +58,20 @@ ANATOMICAL_ASSETS = (
                 "Genesis9MaleGenitalia.dsf", "Default UVs UDIM 1011.dsf"),
 )
 
+G81_FEMALE_AE_FOR_MALE = _anatomical(
+    "Genesis 8.1 Female AE for Male", "Genesis 8/Genesis 8 Female Genitalia for G8M", "Genesis8FemaleGenitalia.dsf",
+)
 
-def anatomical_transfer_assets(libraries, gender: str) -> dict[str, Path]:
+
+def anatomical_transfer_assets(libraries, gender: str, *, female_on_male: bool = False) -> dict[str, Path]:
     """Return the matching stock grafts and UVs only when the pair is installed."""
     offset = ("Female", "Male").index(gender)
     roots = _roots(libraries)
     source, target = ANATOMICAL_ASSETS[offset], ANATOMICAL_ASSETS[offset + 2]
+    if female_on_male:
+        if gender != "Male":
+            raise ValueError("The female-for-male graft requires a Genesis 8.1 Male donor.")
+        source, target = G81_FEMALE_AE_FOR_MALE, ANATOMICAL_ASSETS[2]
     paths = {}
     for spec, prefix in ((source, "source"), (target, "target")):
         for name, relative in zip(("geometry", "uv"), spec.files, strict=True):
@@ -110,7 +118,7 @@ def check_setup(libraries: Iterable[str | Path]) -> str:
     if g9_root and not _is_file(g9_root / G9_PBR_SHADER):
         lines.append("PBRSkin shader not found in the selected Genesis 9 skin library.")
     for heading, specs in (("Starter Essentials", BASE_ASSETS), ("Genesis 9 clones", G9_CLONES),
-                           ("Anatomical Elements (optional)", ANATOMICAL_ASSETS)):
+                           ("Anatomical Elements (optional)", (*ANATOMICAL_ASSETS, G81_FEMALE_AE_FOR_MALE))):
         lines.extend(("", heading))
         for check in _check_assets(roots, specs):
             found = sum(bool(paths) for paths in check.found)

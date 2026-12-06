@@ -254,3 +254,40 @@ def test_preinspected_product_uses_canonical_labels_and_selected_library_first(c
     with pytest.raises(ValueError, match="not both"):
         convert_character(skin, target, bundle, output, character_name="Blocked", character_product=product,
                           product_dsx=dsx)
+
+@pytest.mark.parametrize("stock_uv", [True, False])
+def test_female_graft_for_male_requires_its_own_stock_uv_and_atlas(conversion, stock_uv):
+    skin, target, bundle, output = conversion
+    src = character.SkinSource("G8.1", "Base 8.1 Male", UBER, "Genesis8_1Male", True)
+    manifest = bundle / "G8 Base Male.json"
+    data = read_dson(manifest)
+    data.update(generation=src.generation, source_uv=src.uv)
+    part = character.FEMALE_ON_MALE_PART
+    data["parts"][part] = {"file": "cross.npz", "join_recipe": character.FEMALE_ON_MALE_RECIPE,
+                           "slots": {"1": "Genitalia", "2": "Body"}}
+    _doc(manifest, data)
+    uv = np.zeros((3, 3, 2), np.uint16)
+    ids = np.tile(np.array([1, 2, 1], np.uint8), (3, 1))
+    np.savez(bundle / "cross.npz", uv=uv, source_id=ids, coverage=np.ones((3, 3), dtype=bool),
+             weld_uv=uv, weld_ids=ids, weld_mix=np.full(ids.shape, 65535, np.uint16))
+    exporter = character._Export(src, {"scene": {}}, skin, character.TransferBundle(manifest, src),
+                                 target, output, "Cross G9", (skin.parents[1],))
+    exporter.skin["Body"] = _surface()
+    exporter.base = {"Body": _surface()}
+    name = "Genesis8FemaleGenitalia"
+    doc = build_g9_iray_uber_preset({"Genitalia": _surface("Paint.png")}, asset_id="/People/Graft.duf")
+    doc["asset_info"]["type"] = "preset_hierarchical_material"
+    doc["scene"]["nodes"] = [{"id": src.owner}, {"id": name, "parent": f"#{src.owner}",
+                                                 "geometries": [{"id": "graft-geo"}]}]
+    asset = character.G81_FEMALE_AE_FOR_MALE if stock_uv else character.ANATOMICAL_ASSETS[0]
+    doc["scene"]["materials"][0].update(geometry="#graft-geo", uv_set=f"/{asset.files[1].as_posix()}#default")
+    file = _doc(skin.parent / "Graft.duf", doc)
+    if not stock_uv:
+        with pytest.raises(ValueError, match="UV does not match"):
+            exporter._material_variant(doc, file, file.name, 1)
+        assert not exporter.report["presets"]
+        return
+    exporter._material_variant(doc, file, file.name, 1)
+    preset = read_dson(output / exporter.report["presets"][0])
+    assert [node["id"] for node in preset["scene"]["nodes"]] == ["Genesis9", character.G9_FEMALE_ANATOMY]
+    assert any(url.endswith("_1012.jpg") for url in exporter.report["texture_sizes"])

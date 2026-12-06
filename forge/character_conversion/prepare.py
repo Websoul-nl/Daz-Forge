@@ -32,6 +32,8 @@ RECIPE = 1
 ANATOMY_JOIN_RECIPE = 6
 MALE_GRAFT_MAPPING = "welded-rim-fold-internal-v1"
 FEMALE_ANATOMY_JOIN_RECIPE = 4
+FEMALE_ON_MALE_RECIPE = 2
+FEMALE_ON_MALE_PART = "FemaleAnatomyForMale"
 
 
 @dataclass(frozen=True)
@@ -309,6 +311,8 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
     libraries = tuple(libraries)
     assets = scene_assets(libraries, profile)
     anatomy = anatomical_transfer_assets(libraries, spec.gender)
+    female_on_male = (anatomical_transfer_assets(libraries, spec.gender, female_on_male=True)
+                      if (spec.gender, spec.generation) == ("Male", "G8.1") else {})
     female = spec.gender == "Female"
     blender = find_blender()
     root = resolution_cache(settings_file, size)
@@ -323,11 +327,24 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
         if female and anatomy:
             options = {"studio": studio} if studio is not None else {}
             anatomy["female_fit"] = _evaluate_female_fit(stage, assets, libraries, stop, progress, **options)
+        if female_on_male:
+            reference = anatomical_transfer_assets(libraries, "Female")
+            try:
+                if not reference:
+                    raise ValueError("The stock Genesis 8 Female AE is needed as a fit reference.")
+                fit = _evaluate_female_fit(stage, assets, libraries, stop, progress, studio=studio)
+            except (OSError, ValueError) as exc:
+                progress(f"Female graft for the male body not prepared: {exc}")
+                female_on_male = {}
+            else:
+                female_on_male.update(female_fit=fit, reference_geometry=reference["source_geometry"],
+                                      reference_uv=reference["source_uv"])
         arguments = {
             "assets": {name: str(value) if isinstance(value, Path) else value
                        for name, value in vars(assets).items()},
             "payload": str(payload), "size": size, "profile": profile,
             "anatomy": {key: str(path) for key, path in anatomy.items()},
+            "female_on_male": {key: str(path) for key, path in female_on_male.items()},
         }
         inputs = stage / "inputs.json"
         inputs.write_text(json.dumps(arguments), encoding="utf-8")
@@ -383,6 +400,11 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
             if not female and anatomy_qa.get("mapping") == MALE_GRAFT_MAPPING:
                 parts["Anatomy"].update(mapping=MALE_GRAFT_MAPPING,
                                         rim_body="Torso" if spec.generation == "G8" else "Body")
+        cross_report = payload / "female-on-male-report.json"
+        cross_qa = json.loads(cross_report.read_text(encoding="utf-8")) if cross_report.is_file() else {}
+        if "surface_texels" in cross_qa and (payload / "female_on_male_uv.npz").is_file():
+            parts[FEMALE_ON_MALE_PART] = {"file": "female_on_male_uv.npz", "join_recipe": FEMALE_ON_MALE_RECIPE,
+                                        "slots": {1: "Genitalia", 2: "Body"}}
         manifest = {
             "schema": "daz-forge-uv-transfer/1", "generation": spec.generation, "source_uv": spec.source_uv,
             "target_uv": "Base Multi UDIM", "forge_recipe": RECIPE, "resolution": size, "parts": parts,
@@ -394,6 +416,10 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
         }
         if anatomy_qa:
             manifest["anatomy"] = {**anatomy_qa, "input_sha256": {name: _digest(path) for name, path in anatomy.items()}}
+        if cross_qa:
+            manifest["female_on_male"] = {**cross_qa, "input_sha256": {
+                name: _digest(path) for name, path in female_on_male.items()
+            }}
         (payload / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if stop.is_set():
             raise PrepareCancelled

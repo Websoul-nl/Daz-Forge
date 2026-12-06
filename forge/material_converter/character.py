@@ -14,18 +14,22 @@ import numpy as np
 from PySide6.QtGui import QImageReader
 
 from forge.character_conversion.prepare import (
-    ANATOMY_JOIN_RECIPE, FEMALE_ANATOMY_JOIN_RECIPE, MALE_GRAFT_MAPPING,
+    ANATOMY_JOIN_RECIPE, FEMALE_ANATOMY_JOIN_RECIPE, FEMALE_ON_MALE_PART, FEMALE_ON_MALE_RECIPE,
+    MALE_GRAFT_MAPPING,
 )
-from forge.library_setup import ANATOMICAL_ASSETS, G9_GEOMETRY, G9_PBR_SHADER, G9_UV
+from forge.library_setup import ANATOMICAL_ASSETS, G81_FEMALE_AE_FOR_MALE, G9_GEOMETRY, G9_PBR_SHADER, G9_UV
 
 from .atlas import (
     TransferGrid, opaque_color_coverage, project, read_pixels, read_transfer, sample, texel_centers,
     write_base_color_jpeg, write_pixels,
 )
 from .eye_lookup import pad_eye_roles
+from .female_folds import blend_female_folds, prepare_female_folds
 from .g81_skin import _uv, resolve_g81_skin_layout
 from .g9_presets import G9_FEMALE_ANATOMY, G9_FIGURE, G9_MALE_ANATOMY, bind_g9_material_hierarchy, with_g9_male_anatomy_shape
-from .graft_joins import INTERNAL_CHANNELS, match_internal_join, prepare_internal_join
+from .graft_joins import (
+    INTERNAL_CHANNELS, blend_fitted_join, match_internal_join, prepare_fitted_join, prepare_internal_join,
+)
 from .iray_optics import bake_diffuse_split, diffuse_plan
 from .iray_translation import Transfer, audit_iray_skin_channels, translated_iray_skin_values
 from .layered_color import LIE_COLOR_SLOTS, LIE_PRESET_TYPE, as_native_lie_preset, rebase_color_stack
@@ -292,7 +296,7 @@ def _read_transfer_manifest(manifest: Path, source: SkinSource | None = None) ->
 def _has_transfer_payload(manifest: Path, source: SkinSource | None = None) -> bool:
     try:
         parts = _read_transfer_manifest(manifest, source)
-        files = {part[key] for zone, part in parts.items() if zone != "Anatomy"
+        files = {part[key] for zone, part in parts.items() if zone not in {"Anatomy", FEMALE_ON_MALE_PART}
                  for key in ("file", "normal_transform") if key in part}
         return all(_inside(manifest.parent, relative).is_file() for relative in files)
     except (OSError, ValueError):
@@ -357,6 +361,24 @@ class TransferBundle:
         if not present or present - slots.keys():
             raise ValueError(f"{zone}: missing UV donor regions")
         return uv, ids, {i: slots[i] for i in sorted(present)}
+
+    def fitted_anatomy_coverage(self, zone, shape):
+        part = self.parts[zone]
+        with np.load(_inside(self.root, part["file"]), allow_pickle=False) as data:
+            coverage = data["coverage"]
+        if coverage.shape != shape or coverage.dtype != np.bool_:
+            raise ValueError("Invalid fitted graft coverage mask")
+        return coverage
+
+    def fitted_anatomy_weld(self, zone, shape):
+        part = self.parts[zone]
+        with np.load(_inside(self.root, part["file"]), allow_pickle=False) as data:
+            uv, ids, mix = (data[key] for key in ("weld_uv", "weld_ids", "weld_mix"))
+        if (uv.shape != (*shape, 2) or uv.dtype != np.uint16 or ids.shape != shape
+                or ids.dtype != np.uint8 or ids.max() > 2 or mix.shape != shape or mix.dtype != np.uint16
+                or not np.array_equal(ids > 0, mix > 0)):
+            raise ValueError("Invalid fitted graft weld mask")
+        return TransferGrid(decode_uv_lookup(uv), ids), mix
 
     def anatomy_join(self, shape):
         part = self.parts["Anatomy"]
@@ -440,23 +462,29 @@ def _scale(value, color):
     raise ValueError("Regional multiplier cannot be baked into a normalized atlas")
 
 
-def _blend_graft_layer(pixels, ids, layer, mix, inputs, *, color):
+def _blend_graft_layer(pixels, ids, layer, mix, inputs, *, color, allow_constants=False):
     """Apply a calibrated local lookup, without adding coverage to the base atlas."""
     size = len(ids)
     uv, labels = layer.at_size(size)
     axis = np.minimum(((np.arange(size) + .5) * len(mix) / size).astype(int), len(mix) - 1)
-    for start in range(0, size, 64):
-        rows = slice(start, start + 64)
-        opacity = mix[axis[rows, None], axis]
-        for slot, (path, scale) in inputs.items():
-            if path is None:
-                continue
+    for slot, (path, scale) in inputs.items():
+        if path is None and not allow_constants:
+            continue
+        image = None
+        for start in range(0, size, 64):
+            rows = slice(start, start + 64)
+            opacity = mix[axis[rows, None], axis]
             y, x = np.nonzero((labels[rows] == slot) & (ids[rows] != 0) & (opacity != 0))
             if not x.size:
                 continue
             alpha = opacity[y, x, None].astype(np.float32) / 65535
             y += start
-            donor = sample(read_pixels(path, color), uv[y, x])
+            if path is None:
+                donor = np.ones((len(x), 4), dtype=np.float32)
+            else:
+                if image is None:
+                    image = read_pixels(path, color)
+                donor = sample(image, uv[y, x])
             donor[:, :3] *= scale
             pixels[y, x] = pixels[y, x] * (1 - alpha) + donor * alpha
 
@@ -484,6 +512,9 @@ class _Export:
         self.anatomy_maps = {}
         self.graft_refinements = None
         self.graft_field = None
+        self.fitted_field = None
+        self.fitted_weld = None
+        self.female_folds = {}
 
     def review(self, route, target, reason, channel=None):
         item = {"route": route, "target": target, "reason": reason}
@@ -559,7 +590,9 @@ class _Export:
         if identity in self.saved_pixels:
             return self.saved_pixels[identity]
         safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", key)
-        if zone == "Anatomy":
+        if zone == FEMALE_ON_MALE_PART:
+            tile = 1012
+        elif zone == "Anatomy":
             tile = 1012 if self.source.uv.endswith(" Female") else 1011
         else:
             tile = TILES[zone] if zone in TILES else ATTACHMENTS[zone][0]
@@ -1079,11 +1112,11 @@ class _Export:
             url = layers[0]["url"]
         return _inside(self.content, unquote(url).lstrip("/")) if url else None
 
-    def _anatomy_map(self, channel, source, body, donors, grid, join, tag):
+    def _anatomy_map(self, channel, source, body, donors, grid, join, tag, anatomy_part="Anatomy"):
         authored = source.channels[channel]
         color = _color(channel, authored)
         neutral = [1, 1, 1] if color else 1
-        part = self.bundle.parts["Anatomy"]
+        part = self.bundle.parts[anatomy_part]
         refinements = part.get("mapping") == MALE_GRAFT_MAPPING
         if refinements:
             if self.graft_refinements is None:
@@ -1112,7 +1145,7 @@ class _Export:
                   for slot, surface in donors.items()}
         body_file = self._body_image(body, body_prop) if join is not None else None
         body_scale = multiplier(body_value)
-        signature = (channel, tuple(inputs.items()), body_file, body_scale, gain)
+        signature = (anatomy_part, channel, tuple(inputs.items()), body_file, body_scale, gain)
         if signature in self.anatomy_maps:
             return self.anatomy_maps[signature]
         size = self.map_size([*(path for path, _ in inputs.values()), body_file], grid.ids.shape[0],
@@ -1154,26 +1187,66 @@ class _Export:
                 y, x = field[0]
                 protected = opacity[axis[y], axis[x]] > 0
             match_internal_join(pixels, field, color=color, protected=protected)
-        path = self.put("Anatomical Elements", "Anatomy", f"{tag}_{channel}", pixels, color,
+        if anatomy_part == FEMALE_ON_MALE_PART and channel in INTERNAL_CHANNELS:
+            if self.fitted_field is None or self.fitted_field[0] != size:
+                coverage = self.bundle.fitted_anatomy_coverage(anatomy_part, grid.ids.shape)
+                if size != len(coverage):
+                    axis = (texel_centers(len(coverage), size) + .5).astype(np.intp)
+                    coverage = coverage[axis[:, None], axis]
+                body_slot, = (int(slot) for slot, region in part["slots"].items() if region == "Body")
+                self.fitted_field = size, prepare_fitted_join(ids, coverage, body_slot=body_slot)
+            blend_fitted_join(pixels, self.fitted_field[1])
+        if anatomy_part == FEMALE_ON_MALE_PART and part.get("join_recipe") == FEMALE_ON_MALE_RECIPE:
+            if self.fitted_weld is None:
+                self.fitted_weld = self.bundle.fitted_anatomy_weld(anatomy_part, grid.ids.shape)
+            _blend_graft_layer(pixels, ids, *self.fitted_weld, inputs, color=color, allow_constants=True)
+        if channel in INTERNAL_CHANNELS and (
+            (anatomy_part == "Anatomy" and self.source.uv.endswith(" Female")
+             and part.get("join_recipe") == FEMALE_ANATOMY_JOIN_RECIPE)
+            or (anatomy_part == FEMALE_ON_MALE_PART and part.get("join_recipe") == FEMALE_ON_MALE_RECIPE)
+        ):
+            slot, = (int(slot) for slot, region in part["slots"].items() if region == "Genitalia")
+            source_path, scale = inputs[slot]
+            if source_path is not None:
+                field_key = anatomy_part, size
+                if field_key not in self.female_folds:
+                    coverage = self.bundle.fitted_anatomy_coverage(anatomy_part, grid.ids.shape)
+                    if size != len(coverage):
+                        axis = (texel_centers(len(coverage), size) + .5).astype(np.intp)
+                        coverage = coverage[axis[:, None], axis]
+                    self.female_folds[field_key] = prepare_female_folds(ids, coverage)
+                blend_female_folds(pixels, self.female_folds[field_key], read_pixels(source_path, color),
+                                   scale, color=color)
+        path = self.put("Anatomical Elements", anatomy_part, f"{tag}_{channel}", pixels, color,
                         base_color_ids=ids if channel == "diffuse" else None)
         result = path, neutral if color else gain
         self.anatomy_maps[signature] = result
         return result
 
-    def _anatomy_preset(self, file, label, index, source, *, default=False):
-        if "Anatomy" not in self.bundle.parts:
+    def _anatomy_preset(self, file, label, index, source, *, default=False, anatomy_part="Anatomy"):
+        female_cross = anatomy_part == FEMALE_ON_MALE_PART
+        part = self.bundle.parts.get(anatomy_part, {})
+        if female_cross and part.get("join_recipe") not in {1, FEMALE_ON_MALE_RECIPE}:
+            raise ValueError("Run Prepare Forge for the selected Genesis 8.1 Male UV layout with the stock "
+                             "Genesis 8 Female AE, Female Genitalia for Male, and Genesis 9 Female AE installed.")
+        if female_cross and part.get("join_recipe") == 1:
+            self.review("Anatomical Elements", label,
+                        "Using the older female-for-male fit. Run Prepare Forge for the registered fit.")
+        if anatomy_part not in self.bundle.parts:
             if self.source.uv.endswith(" Female"):
                 raise ValueError("No welded female graft lookup. Select a local fit and run Prepare Forge with both stock AE assets indexed.")
             raise ValueError("No matching graft lookup. Run Prepare Forge with both stock AE assets indexed.")
         route = _shader(source)
         if route != self.source.shader or self.base is None or "Body" not in self.base:
             raise ValueError("Anatomical Elements require a matching converted body shader")
-        uv, ids, names = self.bundle.load("Anatomy")
+        uv, ids, names = self.bundle.load(anatomy_part)
         if "Genitalia" not in names.values() or not set(names.values()) <= {"Genitalia", "Torso", "Body", "Legs"}:
             raise ValueError("Invalid Anatomical Elements donor regions")
+        if female_cross and set(names.values()) != {"Genitalia", "Body"}:
+            raise ValueError("The female-for-male atlas needs both graft and male body donors.")
         donors = {slot: source if name == "Genitalia" else self.skin[name] for slot, name in names.items()}
         grid = TransferGrid(uv, ids)
-        join = self.bundle.anatomy_join(ids.shape)
+        join = None if female_cross else self.bundle.anatomy_join(ids.shape)
         authored = {name for name, channel in source.channels.items() if has_texture(channel)}
         if "diffuse" not in authored:
             raise ValueError("Anatomical Elements require an authored Base Color map")
@@ -1195,7 +1268,7 @@ class _Export:
             channel_join = None if channel in ANATOMY_LIGHTING_MAPS and not compatible_lighting else join
             try:
                 maps[channel], values[channel] = self._anatomy_map(
-                    channel, source, body, donors, grid, channel_join, f"Graft{index}",
+                    channel, source, body, donors, grid, channel_join, f"Graft{index}", anatomy_part,
                 )
             except (ValueError, KeyError) as exc:
                 if channel == "diffuse":
@@ -1210,7 +1283,7 @@ class _Export:
         match_skin_lighting(body, surface)
         if authored & OVERLAY_CHANNELS:
             surface.channels.setdefault(OVERLAY_WEIGHT, {})["value"] = 0
-        female = self.source.uv.endswith(" Female")
+        female = female_cross or self.source.uv.endswith(" Female")
         owner = G9_FEMALE_ANATOMY if female else G9_MALE_ANATOMY
         name = "Anatomical Elements/" + ("AE - Default.duf" if default else Path(label).name)
         asset = self.asset(name)
@@ -1265,12 +1338,19 @@ class _Export:
                            for g in node.get("geometries", ())}
         gender = self.source.uv.rsplit(" ", 1)[1]
         expected = (self.source.generation, gender.casefold())
-        role = part if part in {"Lashes", "Tear", "Anatomy"} else "Figure"
+        cross = part == FEMALE_ON_MALE_PART
+        role = "Anatomy" if cross else part if part in {"Lashes", "Tear", "Anatomy"} else "Figure"
+        if cross:
+            node = nodes.get(owner, {})
+            parent = nodes.get(unquote(node.get("parent", "")).removeprefix("#"), {})
+            if (expected != ("G8.1", "male")
+                    or _variant_target(parent.get("url") or parent.get("id")) != (*expected, "Figure")):
+                raise ValueError("The female-for-male graft preset must target Genesis 8.1 Male.")
         stock_assets = set()
 
         def check(reference, target_role):
             target = _variant_target(reference)
-            required = ("G8", gender.casefold()) if target_role == "Anatomy" else expected
+            required = ("G8", "female" if cross else gender.casefold()) if target_role == "Anatomy" else expected
             if target is not None and (target[:2] != required or target[2] != target_role):
                 raise ValueError(f"Variant target {reference} is incompatible with {expected[0]} {gender} ({part})")
             path = unquote(reference or "").partition("#")[0]
@@ -1307,7 +1387,10 @@ class _Export:
                       if unquote(geo["id"]) in references or not rows and name in (references | {owner})]
         for geo in geometries:
             url = geo.get("url", "")
-            if url and unquote(url).casefold() != "#geometry":
+            # A local geometry alias under a validated owner is not a figure ID.
+            selection_alias = (owner is not None and
+                               unquote(url).rstrip(":") == f"name://@selection#geometries/{unquote(geo['id'])}")
+            if url and unquote(url).casefold() != "#geometry" and not selection_alias:
                 check(url, role)
 
         uv_assignments = set()
@@ -1339,13 +1422,16 @@ class _Export:
                 seen.add(ref)
                 row = library.get(ref[1:])
         if not authored:
+            if cross:
+                raise ValueError("The preset does not explicitly identify the stock female-for-male graft UV.")
             if role == "Anatomy" and (owner is None or _variant_target(owner) is None):
                 raise ValueError("Anatomical Elements preset does not identify a stock graft UV")
             return  # Selection-only presets inherit the selected source's layout.
         if role == "Figure":
             allowed = {_uv(gender, self.source.uv.startswith("Base 8.1")).casefold()}
         elif role == "Anatomy":
-            stock = ANATOMICAL_ASSETS[1 if gender == "Male" else 0].files[1]
+            asset = G81_FEMALE_AE_FOR_MALE if cross else ANATOMICAL_ASSETS[1 if gender == "Male" else 0]
+            stock = asset.files[1]
             allowed = {("/" + stock.as_posix() + "#default").casefold()}
         else:
             # Fitted lashes and tears have their own stock UVs, not the skin UV.
@@ -1498,8 +1584,10 @@ class _Export:
         grafts = [(group, rows, owner) for group, rows, owner in groups if group.keys() == {"Genitalia"}
                   and has_texture(group["Genitalia"].channels.get("diffuse", {}))]
         for group, rows, owner in grafts:
-            self._validate_variant(doc, rows, "Anatomy", owner)
-            self._anatomy_preset(file, label, index, group["Genitalia"])
+            part = FEMALE_ON_MALE_PART if (self.source.generation == "G8.1"
+                and self.source.uv.endswith(" Male") and _variant_target(owner) == ("G8", "female", "Anatomy")) else "Anatomy"
+            self._validate_variant(doc, rows, part, owner)
+            self._anatomy_preset(file, label, index, group["Genitalia"], anatomy_part=part)
         if grafts:
             groups = [entry for entry in groups if entry not in grafts]
             if not groups:

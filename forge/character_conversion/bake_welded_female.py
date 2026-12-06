@@ -1,5 +1,8 @@
 """Build the female graft lookup on the evaluated, fitted welded surface."""
 
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
 import bpy
 import numpy as np
 from mathutils import Vector
@@ -7,6 +10,7 @@ from mathutils.bvhtree import BVHTree
 from mathutils.geometry import barycentric_transform
 
 from forge.character_conversion.bake_anatomy import _encode, _pad, _texels
+from forge.material_converter.graft_joins import fitted_weld_weights
 
 
 def polygons(geometry, uv, allowed, hidden):
@@ -84,12 +88,81 @@ def make_donor(mesh, low, high):
     return sample
 
 
-def bake_welded_female(out, size, src, src_uv, dst, dst_uv, fit, anatomy, body_slot):
+def register_female_fit(fit, reference, reference_uv, graft, graft_uv):
+    """Carry the approved female fit into the shape of the stock graft for male."""
+    faces = [row[2:] for row in reference["polylist"]["values"]]
+    points = np.asarray(reference["vertices"]["values"])
+    target = np.asarray(graft["vertices"]["values"])
+    if (points.shape != target.shape or faces != [row[2:] for row in graft["polylist"]["values"]]
+            or any(reference_uv[key] != graft_uv[key] for key in ("uvs", "polygon_vertex_indices"))):
+        raise ValueError("The stock female and female-for-male grafts do not share the expected topology and UVs.")
+
+    def affine_rows(points):
+        return np.column_stack((points, np.ones(len(points))))
+
+    design = affine_rows(points)
+    affine, _, rank, _ = np.linalg.lstsq(design, target, rcond=None)
+    delta = target - design @ affine
+    if rank != 4 or np.linalg.det(affine[:3]) <= 0 or np.max(np.linalg.norm(delta, axis=1)) > 2.5:
+        raise ValueError("The female graft shapes could not be registered reliably.")
+    triangles = [(face[0], face[i], face[i+1]) for face in faces for i in range(1, len(face)-1)]
+    points, offsets = [Vector(p) for p in points], [Vector(p) for p in delta]
+    tree = BVHTree.FromPolygons(points, triangles, all_triangles=True)
+    registered = affine_rows(fit) @ affine
+    # Follow the local variation between corresponding graft vertices as well
+    # as the overall shift, fading that correction away from the graft.
+    for i, point in enumerate(fit):
+        hit, _, index, distance = tree.find_nearest(Vector(point), 8)
+        if index is None:
+            continue
+        corners = triangles[index]
+        shift = barycentric_transform(hit, *(points[j] for j in corners), *(offsets[j] for j in corners))
+        registered[i] += np.asarray(shift) * (1 - distance / 8)
+    return registered
+
+
+def bake_registered_female(out, size, src, src_uv, dst, dst_uv, female_fit, weld_fit, anatomy, reference):
+    fit = register_female_fit(np.asarray(female_fit), *reference, *anatomy[:2])
+    with TemporaryDirectory(prefix=".female-registration-", dir=out.parent) as temp:
+        registered = Path(temp) / "registered.npz"
+        weld = Path(temp) / "weld.npz"
+        args = (size, src, src_uv, dst, dst_uv)
+        report = bake_welded_female(registered, *args, fit, anatomy, "Body", check_stock_weld=True)
+        bake_welded_female(weld, *args, weld_fit, anatomy, "Body", check_stock_weld=True)
+        with np.load(registered, allow_pickle=False) as inner, np.load(weld, allow_pickle=False) as outer:
+            uv, ids, coverage = (inner[key] for key in ("uv", "source_id", "coverage"))
+            weld_uv, weld_ids = outer["uv"], outer["source_id"]
+            if not np.array_equal(coverage, outer["coverage"]) or not np.array_equal(ids > 0, weld_ids > 0):
+                raise ValueError("Registered fit and weld coverage do not agree.")
+        mix = fitted_weld_weights(coverage, weld_ids > 0)
+        weld_ids[mix == 0] = 0
+        weld_uv[mix == 0] = 0
+        np.savez_compressed(out, uv=uv, source_id=ids, coverage=coverage,
+                            weld_uv=weld_uv, weld_ids=weld_ids, weld_mix=mix)
+    return {**report, "mapping": "registered-female-welded",
+            "preserved_weld_texels": int(np.count_nonzero(mix == 65535))}
+
+
+def validate_stock_weld(geometry, graft):
+    weld = graft["graft"]
+    body = np.asarray(geometry["vertices"]["values"])
+    points = np.asarray(graft["vertices"]["values"])
+    pairs = np.asarray(weld["vertex_pairs"]["values"])
+    if (weld["vertex_count"] != len(body) or weld["poly_count"] != len(geometry["polylist"]["values"])
+            or pairs.ndim != 2 or pairs.shape[1] != 2 or not len(pairs) or np.any(pairs < 0)
+            or np.any(pairs[:, 0] >= len(points)) or np.any(pairs[:, 1] >= len(body))
+            or np.max(np.linalg.norm(points[pairs[:, 0]] - body[pairs[:, 1]], axis=1)) > .02):
+        raise ValueError("The stock graft does not weld to the selected Genesis 8.1 body.")
+
+
+def bake_welded_female(out, size, src, src_uv, dst, dst_uv, fit, anatomy, body_slot, *, check_stock_weld=False):
     src_graft, src_graft_uv, dst_graft, dst_graft_uv = anatomy
     body, rest = (np.asarray(g['vertices']['values']) for g in (src, dst))
     fit = np.asarray(fit, dtype=float)
     if fit.shape != rest.shape or not np.isfinite(fit).all() or np.max(np.abs(fit - rest)) < .01:
         raise ValueError("Female AE needs a fitted Genesis 9 mesh, not an unchanged base mesh.")
+    if check_stock_weld:
+        validate_stock_weld(src, src_graft)
     coords = body_deformation(rest, fit, dst, dst_graft)
     src_zones = dict.fromkeys(src['polygon_material_groups']['values'], 0)
     src_zones[body_slot] = 2
@@ -131,7 +204,7 @@ def bake_welded_female(out, size, src, src_uv, dst, dst_uv, fit, anatomy, body_s
     coverage = ids>0
     covered = np.count_nonzero(coverage)
     adjacent = np.count_nonzero(ids == 2)
-    if covered < .2 * size * size or adjacent >= .5 * covered:
+    if covered < .2 * size * size or adjacent >= .5 * covered or (check_stock_weld and adjacent == 0):
         raise ValueError("The fitted female graft did not pass donor coverage checks.")
     _pad(ids,(coords,),max(2, size * 24 // 4096))
     np.savez_compressed(out,uv=coords,source_id=ids,coverage=coverage)

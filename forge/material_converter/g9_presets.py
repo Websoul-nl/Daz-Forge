@@ -2,7 +2,8 @@
 
 from collections.abc import Mapping
 from copy import deepcopy
-from urllib.parse import unquote
+import re
+from urllib.parse import quote, unquote
 
 from forge.material_converter.pbr_presets import SurfaceMaterial, _content_path, build_g9_material_preset
 
@@ -17,9 +18,11 @@ G9_UNCIRCUMCISED_MORPH = "body_bs_Uncircumcised_HD3"
 G9_UNCIRCUMCISED_CONTROL = "body_ctrl_Uncircumcised_HD3"
 
 
-def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str) -> dict:
+def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str,
+                               fitted_owners: frozenset[str] = frozenset()) -> dict:
     """Combine converted selection presets under a G9 root and existing fitted nodes."""
-    if not presets or presets.keys() - G9_MATERIAL_OWNERS:
+    if (not presets or presets.keys() - (G9_MATERIAL_OWNERS | fitted_owners)
+            or any(not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_. -]*", owner) for owner in fitted_owners)):
         raise ValueError("Choose supported native Genesis 9 material owners")
     asset_id = _content_path(asset_id)
     if not asset_id.casefold().endswith(".duf"):
@@ -32,7 +35,7 @@ def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str) ->
     }
 
     def selection_node(name):
-        bound = {"id": name, "url": f"name://@selection/{name}:"}
+        bound = {"id": name, "url": f"name://@selection/{quote(name)}:"}
         if name != G9_FIGURE:
             bound["parent"] = f"#{G9_FIGURE}"
         return bound
@@ -88,7 +91,7 @@ def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str) ->
 
         if block.get("materials"):
             geometry_id = f"{owner}-1"
-            node["geometries"] = [{"id":geometry_id,"url":f"name://@selection#geometries/{owner}:"}]
+            node["geometries"] = [{"id":geometry_id,"url":f"name://@selection#geometries/{quote(owner)}:"}]
             for index, material in enumerate(block["materials"]):
                 rebind_images(material)
                 if material.get("url", "").startswith("#"):
@@ -103,7 +106,7 @@ def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str) ->
             url = animation["url"]
             if not url.startswith("name://@selection#materials/"):
                 raise ValueError("Only selection-targeted material properties can be bound")
-            animation["url"] = owner + url.removeprefix("name://@selection")
+            animation["url"] = quote(owner) + url.removeprefix("name://@selection")
             if url.endswith("/image"):
                 for key in animation["keys"]:
                     key[1] = image_ref(key[1])

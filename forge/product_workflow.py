@@ -19,10 +19,17 @@ from forge.analyzer.review_contract import build_review_contract, contract_to_di
 from forge.analyzer.scan_progress import ScanControl
 from forge.analyzer.source import SourceScan, scan_source, source_snapshot
 from forge.analyzer.support import parse_support_metadata
+from forge.character_conversion.product_actor import integrate_actor
+from forge.character_conversion.actor_fidelity import integrate_actor_fidelity
+from forge.character_conversion.product_morphs import (
+    calibration_for_source, integrate_primary_dials, local_shape_calibration, supports_primary_dials,
+)
+from forge.character_conversion.shape_controls import integrate_shape_controls
+from forge.character_conversion.wearable_transfer import integrate_head_wearables, supports_head_wearables
 from forge.library_setup import G9_LIBRARY_REQUIRED, has_g9_base
 from forge.material_converter.character import (
     BUNDLED_TRANSFERS, PBR, SHADER_FILE, PreparedTransfer, compatible_prepared_transfer, convert_character,
-    has_bundled_transfers, inspect_skin,
+    has_bundled_transfers, head_wearable_owners, inspect_skin,
 )
 from forge.material_converter.naming import g9_product_name
 from forge.material_converter.pbr_presets import read_dson
@@ -56,6 +63,7 @@ class ProductAsset:
     category: str
     generation: str = ""
     mapped_pose: bool = False
+    head_wearable: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +89,7 @@ class TaskOption:
     count: int
     status: str
     description: str = ""
+    included_with: str = ""
 
     @property
     def ready(self) -> bool:
@@ -127,7 +136,9 @@ def _file_category(path: str, kind: str, hint: str) -> str:
         word in hint for word in ("material", "layered")
     ):
         return "skin"
-    if kind == "preset_wearables" or any(part in {"clothing", "wardrobe", "accessories", "hair"} for part in parts):
+    if kind in {"wearable", "preset_wearables"} or hint.startswith("follower/attachment") or any(
+        part in {"clothing", "wardrobe", "accessories", "hair"} for part in parts
+    ):
         return "wardrobe"
     if parts[0] in {"props", "environments", "vehicles", "figures"} or "prop" in hint:
         return "props"
@@ -154,7 +165,8 @@ def _describe_asset(path: str, document: object, hint: str) -> ProductAsset | No
                 mapped = convert_pose(document, direction).converted_channels > 0
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass
-    return ProductAsset(path, category, generation, mapped)
+    head_wearable = category == "wardrobe" and bool(head_wearable_owners(path, document))
+    return ProductAsset(path, category, generation, mapped, head_wearable)
 
 
 def _read_archive_metadata(archive: ZipFile, member: str, control: ScanControl | None) -> bytes | None:
@@ -240,7 +252,16 @@ def _inspect_zip(source: Path, libraries: tuple[Path, ...], control: ScanControl
                              tuple(Path(root).resolve() for root in libraries))
 
 
+def _catalog_art(store_id: str, token: str, cloud_content: Path | None) -> Path | None:
+    if cloud_content is None or store_id.casefold() != "daz 3d" or not re.fullmatch(r"[0-9]{1,10}", token):
+        return None
+    meta = cloud_content.expanduser().resolve() / "data/cloud/meta"
+    cover = meta / f"1_{int(token)}.jpg"
+    return cover if cover.is_file() else None
+
+
 def inspect_product(source: Path, *, libraries: tuple[Path, ...] = (), progress=lambda message: None,
+                    cloud_content: Path | None = None,
                     control: ScanControl | None = None) -> ProductInspection:
     source = Path(source).resolve()
     if source.suffix.casefold() == ".zip":
@@ -284,11 +305,12 @@ def inspect_product(source: Path, *, libraries: tuple[Path, ...] = (), progress=
     owned_image = installed.image if installed.image and any(
         Path(file.source_path) == installed.image for file in scan.files
     ) else None
+    cover = _catalog_art(metadata.store_id, metadata.product_token, cloud_content) or owned_image
     return ProductInspection(
         installed.manifest,
         ProductMetadata(metadata.product_name or installed.manifest.stem, metadata.store_id, metadata.vendor,
                         metadata.artists, metadata.product_token, metadata.global_id,
-                        str(owned_image) if owned_image else ""),
+                        str(cover) if cover else ""),
         ", ".join(sorted(generations)), character.skins,
         tuple(dict.fromkeys((*scan.hard_errors, *scan.warnings))), scan, snapshot, installed, character, tuple(assets),
     )
@@ -302,7 +324,8 @@ def _skin_candidate(inspection: ProductInspection, path: Path | None) -> SkinCan
 
 def task_options(inspection: ProductInspection, *, mode: str, preset: PoseConversionPreset,
                  skin: Path | None, g9_library: Path | None, uv: str | None = None,
-                 prepared_transfer: PreparedTransfer = None) -> tuple[TaskOption, ...]:
+                 prepared_transfer: PreparedTransfer = None,
+                 shape_calibration: Path | None = None) -> tuple[TaskOption, ...]:
     if mode == "repack":
         ready = bool(inspection.scan.files) and not (inspection.scan.hard_errors or inspection.scan.duplicates)
         return (TaskOption("package", "Original product", len(inspection.scan.files),
@@ -320,6 +343,7 @@ def task_options(inspection: ProductInspection, *, mode: str, preset: PoseConver
                          "Rigging fits an imported G9 morph; automatic shape and JCM transfer are not available."
                          if shape else "")]
     candidate = _skin_candidate(inspection, skin)
+    source = candidate.source if candidate else None
     skins = len(inspection.skin_choices)
     skin_count = max(skins, count("skin"))
     if preset is not PoseConversionPreset.G8_TO_G9:
@@ -343,14 +367,21 @@ def task_options(inspection: ProductInspection, *, mode: str, preset: PoseConver
                 ready = False
                 skin_message = "The Genesis 9 library is missing the PBRSkin shader."
             else:
-                skin_message = (f"Use the prepared base-skin atlas with {source.shader}." if prepared else
-                                f"Keep the native {source.shader} route." if ready else
+                skin_message = (f"{source.shader} base skin ready. Count is detected presets; variants checked at export."
+                                if ready else
                                 "No verified UV transfer bundle is installed for this skin.")
             skin_status = "Ready" if ready else "Needs attention"
         except (OSError, ValueError, KeyError) as exc:
             skin_status, skin_message = "Needs attention", str(exc)
     result.append(TaskOption("skin", "Skin & makeup", skin_count, skin_status if skin_count else "Not in product",
                              skin_message if skin_count else ""))
+    if shape and skin_status == "Ready" and supports_primary_dials(inspection.installed, source, shape_calibration):
+        result[0] = TaskOption("shape", "Shape", shape, "Included with Skin & makeup",
+                               "Primary head and body dials. Rigging and JCMs remain a DAZ handoff.",
+                               included_with="skin")
+    elif shape and skin_status == "Ready":
+        result[0] = TaskOption("shape", "Shape", shape, "DAZ handoff",
+                               "No matching local shape calibration. Materials can still be exported.")
     poses = count("poses")
     expected = "G8" if preset is PoseConversionPreset.G8_TO_G9 else "G9"
     ready = sum(a.category == "poses" and a.generation == expected and a.mapped_pose for a in inspection.assets)
@@ -361,6 +392,14 @@ def task_options(inspection: ProductInspection, *, mode: str, preset: PoseConver
                                  f"{ready} pose(s) have mapped channels for this direction." if poses else ""))
     for key, label in (("wardrobe", "Wardrobe & accessories"), ("props", "Props"), ("shaders", "Shader presets")):
         found = count(key)
+        if key == "wardrobe" and inspection.character and preset is PoseConversionPreset.G8_TO_G9:
+            included = sum(a.head_wearable for a in inspection.assets if a.category == key)
+            if included and supports_head_wearables(source):
+                other = found - included
+                description = f"{included} head wearable(s) included with the skin export. {other} copy only." if other else ""
+                result.append(TaskOption(key, label, found, "Included with Skin & makeup", description,
+                                         included_with="skin"))
+                continue
         result.append(TaskOption(key, label, found, "Copy only" if found else "Not in product",
                                  "Use Repack as-is to include the original files." if found else ""))
     return tuple(result)
@@ -494,50 +533,131 @@ def _pose_scan(inspection: ProductInspection, preset: PoseConversionPreset) -> S
     return replace(inspection.scan, files=files, hard_errors=(), duplicates=())
 
 
-def _converted_material_package(inspection, request, metadata, target, g9_library, progress, prepared_transfer):
+def _converted_material_package(inspection, request, metadata, target, g9_library, progress, prepared_transfer, studio,
+                                shape_calibration=None):
     with TemporaryDirectory(prefix=".materials-", dir=target) as staging:
         return _build_material_dim(inspection, request, metadata, target, g9_library, progress, prepared_transfer,
-                                   Path(staging))
+                                   Path(staging), studio=studio, shape_calibration=shape_calibration)
 
 
-def _build_material_dim(inspection, request, metadata, target, g9_library, progress, prepared_transfer, staging):
+_MATERIAL_CATEGORY_FALLBACKS = {
+    "Anatomical Elements": "Genitalia",
+    "Beard": "Facial Hair",
+    "LIE Overlay": "Makeup",
+    "Mouth Cavity": "Mouth",
+    "Skin Variant": "Skin",
+    "Tear": "Eyes/Tears",
+}
+
+
+def _material_categories(root: str, role: str, categories: tuple[str, ...], source_names: set[str]) -> list[str]:
+    # Base skin belongs in one branch even when the vendor also lists it in a generic Skin category.
+    if role == "Skin":
+        return [f"{root}/Skin"]
+    product_categories = {}
+    for category in categories:
+        parts = PurePosixPath(category.lstrip("/")).parts
+        if tuple(part.casefold() for part in parts[:2]) != ("default", "materials"):
+            continue
+        branch = next((i for i in range(2, len(parts) - 1) if parts[i].casefold() in source_names), None)
+        if branch is not None:
+            path = f"{root}/{'/'.join(parts[branch + 1:])}"
+            product_categories.setdefault(path.casefold(), path)
+    if product_categories:
+        return list(product_categories.values())
+    return [f"{root}/{_MATERIAL_CATEGORY_FALLBACKS.get(role, role or 'Other')}"]
+
+
+def _build_material_dim(inspection, request, metadata, target, g9_library, progress, prepared_transfer, staging,
+                        *, studio=None, shape_calibration=None):
     candidate = _skin_candidate(inspection, request.skin)
     source = candidate.source or inspect_skin(read_dson(candidate.path), request.uv)
     transfer = compatible_prepared_transfer(prepared_transfer, source)
     result = convert_character(candidate.path, g9_library, transfer, staging, character_name=request.metadata.name,
                                include_pbr=request.include_pbr, confirmed_uv=request.uv,
                                character_product=inspection.character, progress=progress, build_archive=False)
-    scan = scan_source(result.folder / "Content")
+    content = result.folder / "Content"
+    details = json.loads(result.report.read_text(encoding="utf-8"))
+    integrate_head_wearables(content, details, inspection.character, source, g9_library, request.metadata.name,
+                             progress, studio=studio)
+    calibration = calibration_for_source(source, shape_calibration)
+    if inspection.installed is not None and calibration is not None:
+        integrate_primary_dials(content, details, inspection.installed, g9_library, calibration, source,
+                                request.metadata.name, progress, studio=studio)
+        libraries = tuple(dict.fromkeys((*inspection.installed.roots, g9_library)))
+        title = g9_product_name(request.metadata.name)
+        integrate_shape_controls(content, details, inspection.installed, libraries, calibration, title)
+        original_actors = {
+            entry.file for entry in inspection.installed.declarations
+            if entry.file and entry.file.suffix.casefold() == ".duf"
+            and entry.hint and entry.hint.content_type.casefold() == "actor/character"
+        }
+        source_preset = next(iter(original_actors)) if len(original_actors) == 1 else None
+        integrate_actor(content, details, libraries, title, progress, studio=studio, source_preset=source_preset)
+        integrate_actor_fidelity(content, details, inspection.installed, libraries, calibration,
+                                 progress, studio=studio)
+    elif any(asset.category == "shape" for asset in inspection.assets):
+        details["review"].append({"route": "Shape", "target": "Character actor",
+                                  "reason": f"Not exported: no matching local {source.generation} "
+                                            f"{source.uv.rsplit(' ', 1)[-1]} shape calibration."})
+    scan = scan_source(content)
     contract = _working_contract(scan)
     contract["product"].update(metadata)
-    source_hint = dict(inspection.scan.declared_hints).get(candidate.label)
+    preset_metadata = {path.casefold(): entry for path, entry in details["preset_metadata"].items()}
+    hints = {label.casefold(): hint for label, hint in inspection.scan.declared_hints}
+    labels = dict(inspection.character.variant_labels) if inspection.character else {}
+    labels[candidate.path] = candidate.label
+    names = {inspection.metadata.name.casefold()}
+    if inspection.character:
+        names.add(inspection.character.name.casefold())
+    gender = "Feminine" if source.uv.endswith(" Female") else "Masculine"
+    root = f"/Default/Materials/Iray/{gender}/{request.metadata.name.strip()}"
     for row in contract["rows"]:
-        if row["path"].casefold().endswith(".duf"):
+        if row["path"] == details.get("actor"):
+            row["final"].update(content_type="Actor/Character", categories=["/Default/Figures/People"],
+                                compatibilities=["/Genesis 9"])
+        elif wearable := details.get("wearables", {}).get(row["path"]):
             final = row["final"]
-            if source_hint and PurePosixPath(row["path"]).name.casefold().startswith("01 skin - "):
+            original = hints.get(wearable["source_label"].casefold())
+            final.update(content_type=wearable["content_type"], categories=[wearable["category"]],
+                         compatibility_base=f"/{request.metadata.name.strip()}/{wearable['target']}",
+                         compatibilities=["/Genesis 9"])
+            if original:
+                final["audience"] = original.audience
+                final["userwords"] = original.userwords
+        elif preset := preset_metadata.get(row["path"].casefold()):
+            final = row["final"]
+            if (preset["category"] in {"Beard", "Eyebrows"}
+                    and row["asset_type"] == "preset_hierarchical_material"):
+                final["content_type"] = "Preset/Materials/Hierarchical/MDL"
+            label = labels.get(Path(preset["source"]), "") if preset["source"] else ""
+            source_hint = hints.get(label.casefold())
+            if source_hint:
                 final["audience"] = source_hint.audience
                 final["userwords"] = source_hint.userwords
-                if source_hint.categories:
-                    final["categories"] = source_hint.categories
+            final["categories"] = _material_categories(root, preset["category"],
+                                                       source_hint.categories if source_hint else (), names)
             final["compatibilities"] = ["/Genesis 9"]
-    details = json.loads(result.report.read_text(encoding="utf-8"))
-    progress("Building the DIM material package")
+    progress("Building the DIM package")
     package = build_dim_package(scan, contract, target)
     return package.zip_path, details
 
 
 def export_product(inspection: ProductInspection, request: ProductRequest, *, output_dir: Path,
                    g9_library: Path | None = None, token_registry_path: Path | None = None,
-                   progress=lambda message: None, prepared_transfer: PreparedTransfer = None) -> ProductExportResult:
+                   progress=lambda message: None, prepared_transfer: PreparedTransfer = None,
+                   studio: Path | None = None) -> ProductExportResult:
     output = Path(output_dir).resolve()
     library_roots = inspection.installed.roots if inspection.installed else inspection.archive_roots
     roots = library_roots + ((Path(g9_library).resolve(),) if g9_library else ())
     if any(output.is_relative_to(root) for root in roots):
         raise ValueError("Choose an export folder outside the installed DAZ libraries.")
     _check_snapshot(inspection, "after inspection")
+    shape_calibration = local_shape_calibration(token_registry_path)
     options = {o.key: o for o in task_options(inspection, mode=request.mode, preset=request.preset, skin=request.skin,
                                                g9_library=g9_library, uv=request.uv,
-                                               prepared_transfer=prepared_transfer)}
+                                               prepared_transfer=prepared_transfer,
+                                               shape_calibration=shape_calibration)}
     requested = tuple(dict.fromkeys(request.tasks))
     if not requested or any(key not in options for key in requested):
         raise ValueError("Choose at least one valid product task.")
@@ -548,6 +668,7 @@ def export_product(inspection: ProductInspection, request: ProductRequest, *, ou
     destination = _safe_destination(output, request.metadata.name)
     registry = load_product_token_registry(token_registry_path) if token_registry_path else ProductTokenRegistry()
     ready_count = sum(options[key].ready for key in requested)
+    flat_skin = ready_count == 1 and "skin" in requested and options["skin"].ready
     outcomes = []
     records = []
     diagnostics = list(inspection.diagnostics)
@@ -585,15 +706,25 @@ def export_product(inspection: ProductInspection, request: ProductRequest, *, ou
                         if result.conversion_report.skipped_count:
                             message += f" {result.conversion_report.skipped_count} skipped."
                     elif key == "skin":
+                        shape_options = {"shape_calibration": shape_calibration} if shape_calibration else {}
                         package, details = _converted_material_package(
-                            inspection, request, metadata, task_dir, g9_library, progress, prepared_transfer,
+                            inspection, request, metadata, task_dir, g9_library, progress, prepared_transfer, studio,
+                            **shape_options,
                         )
                         files = (package,)
                         status = "Converted"
-                        message = f"{len(details['presets'])} material preset(s) packaged. {len(details['review'])} item(s) to review."
+                        skipped = sum(row["reason"].startswith("Not exported:") for row in details["review"])
+                        message = f"{len(details['presets'])} material preset(s) packaged."
+                        if wearables := len(details.get("wearables", {})):
+                            message += f" {wearables} Genesis 9 wearable(s) packaged."
+                        if dials := len(details.get("primary_morphs", ())):
+                            message += f" {dials} Genesis 9 morph dial(s) packaged."
+                        if details.get("actor"):
+                            message += " Character actor and master dial packaged."
+                        message += f" {skipped} not exported; see report for details."
                     else:
                         raise ValueError("No verified exporter is available for this task.")
-                    if requested == ("skin",):
+                    if key == "skin" and flat_skin:
                         package.rename(publish / package.name)
                         published_files = (destination / package.name,)
                     else:

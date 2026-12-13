@@ -1,0 +1,107 @@
+(function () {
+    if (!/^ForgeHeadWear_[a-f0-9]{32}$/.test(App.instanceName())) {
+        return;
+    }
+    var configPath = App.scriptArgs[0], config, output;
+    var report = {items: []};
+    function check(ok, message) {
+        if (!ok) {
+            throw new Error(message);
+        }
+    }
+    function load(path) {
+        check(App.getContentMgr().openFile(path, true), "Cannot load " + path);
+    }
+    function select(node) {
+        Scene.selectAllNodes(false);
+        Scene.setPrimarySelection(node);
+    }
+    function figure(name) {
+        var nodes = Scene.getNodeList();
+        for (var i = 0; i < nodes.length; ++i) {
+            if (nodes[i].inherits("DzFigure") && nodes[i].getName() === name) {
+                return nodes[i];
+            }
+        }
+        return null;
+    }
+    try {
+        var input = new DzFile(configPath);
+        check(input.open(DzFile.ReadOnly), "Cannot read the Forge export plan");
+        config = JSON.parse(input.read());
+        input.close();
+        output = config.output;
+        App.getContentMgr().setContentDirectories([output].concat(config.libraries), false);
+        load(config.sourceFigure);
+        var source = figure(config.sourceFigureName || "Genesis8_1Male");
+        select(null);
+        load(config.targetFigure);
+        var target = figure("Genesis9");
+        check(source && target, "The stock G8.1 and G9 figures are required");
+        var clone = target.getObject().findModifier(config.clone || "CloneGenesis8Male");
+        check(clone && typeof DzTransferUtility === "function", "The matching G9 clone and Transfer Utility are required");
+        for (var j = 0; j < config.items.length; ++j) {
+            var item = config.items[j];
+            var result = {owner: item.owner};
+            report.items.push(result);
+            try {
+                select(source);
+                load(item.source);
+                var follower = figure(item.owner);
+                check(follower && follower.getFollowTarget() === source, "The source attachment did not fit");
+                follower.setFollowTarget(null);
+                if (follower.getNodeParent()) {
+                    follower.getNodeParent().removeNodeChild(follower, true);
+                }
+                var transfer = new DzTransferUtility();
+                check(transfer.setSource(target) && transfer.setTarget(follower)
+                      && transfer.setSourceBaseMorph(clone), "Cannot configure the stock clone");
+                transfer.setAdjustTargetBase(true);
+                transfer.setTransferBinding(true);
+                transfer.setTransferUVs(false);
+                transfer.setTransferMaterialGroups(false);
+                transfer.setTransferFaceGroups(false);
+                transfer.setTransferRegionGroups(false);
+                transfer.setTransferMorphs(false);
+                transfer.setTransferTemplateMorphs(false);
+                transfer.setFitToFigure(true);
+                transfer.setParentToFigure(true);
+                transfer.setMergeHierarchies(false);
+                transfer.setRemoveUnusedTargetBones(false);
+                select(target);
+                check(transfer.doTransfer(), "Transfer Utility rejected the projection");
+                Scene.update();
+                var fitted = transfer.getTargetOutputFigure();
+                check(fitted && fitted.getFollowTarget() === target && fitted.findBone("neck2")
+                      && fitted.findBone("head") && !fitted.findBone("neckUpper"), "The attachment did not receive G9 bones");
+                if (fitted.getNodeParent() !== target) {
+                    target.addNodeChild(fitted, true);
+                }
+                fitted.setName(item.target);
+                fitted.setLabel(item.label);
+                select(fitted);
+                var save = new DzNodeSupportAssetFilter(), opts = new DzFileIOSettings();
+                save.setNode(fitted);
+                save.getDefaultOptions(opts);
+                opts.setStringValue("RunSilent", "yes");
+                opts.setStringValue("BaseDataPath", output);
+                opts.setStringValue("VendorName", "Daz Forge");
+                opts.setStringValue("ProductName", config.assetGroup);
+                opts.setStringValue("ItemName", item.itemName);
+                var code = save.doSave(opts, output + "/" + item.destination, "").valueOf();
+                check(code === 0, "DAZ could not save the fitted support asset (" + code + ")");
+                result.saved = true;
+            } catch (error) {
+                result.error = String(error);
+            }
+        }
+    } catch (error) {
+        report.error = String(error);
+    }
+    var log = new DzFile(App.scriptArgs[1]);
+    if (log.open(DzFile.WriteOnly)) {
+        log.write(JSON.stringify(report));
+        log.close();
+    }
+    App.delayedExit(report.error ? 1 : 0);
+}());

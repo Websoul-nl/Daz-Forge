@@ -27,6 +27,7 @@ class DazProfile:
 class DazConnection:
     profile: DazProfile
     libraries: tuple[str, ...]
+    cloud_content: str = ""
 
     @classmethod
     def from_dict(cls, raw) -> DazConnection | None:
@@ -37,7 +38,9 @@ class DazConnection:
         roots = raw.get("libraries")
         if not all(isinstance(value, str) and value.strip() for value in fields) or not isinstance(roots, list):
             return None
-        return cls(DazProfile(*fields, custom=profile.get("custom") is True), merge_libraries(roots))
+        cloud = raw.get("cloud_content")
+        return cls(DazProfile(*fields, custom=profile.get("custom") is True), merge_libraries(roots),
+                   cloud.strip() if isinstance(cloud, str) else "")
 
 
 @dataclass(frozen=True)
@@ -109,7 +112,7 @@ def daz_profiles() -> tuple[DazProfile, ...]:
             for entry in sorted((Path(roaming) / "DAZ 3D").glob(f"{folder} [[]*]")):
                 name = entry.name.removeprefix(folder + " ")
                 if (entry.is_dir() and re.fullmatch(r"\[[A-Za-z0-9_-]+\]", name)
-                        and not name.startswith(("[ForgeSetup_", "[ForgeFemaleAE"))):
+                        and not name.startswith(("[ForgeSetup_", "[ForgeFemaleAE", "[ForgeHeadWear_"))):
                     profiles.append(DazProfile(str(path), release.replace(" ", "") + name, f"{label} {name}"))
     return tuple(profiles)
 
@@ -183,7 +186,8 @@ def probe_daz_environment(profile: DazProfile) -> DazSetup:
             or not all(path is None or isinstance(path, str) for path in paths)):
         raise ValueError("DAZ Studio returned an invalid setup report.")
     libraries = merge_libraries(roots)
-    connection = DazConnection(profile, libraries)
+    cloud = data.get("cloudContent")
+    connection = DazConnection(profile, libraries, cloud.strip() if isinstance(cloud, str) else "")
     report = _setup_report(profile, libraries, dict(zip(files, paths, strict=True)))
     if result:
         report += "\n\nDAZ Studio returned its mappings but reported an error while closing the background session."

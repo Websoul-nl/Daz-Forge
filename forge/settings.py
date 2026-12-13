@@ -45,6 +45,7 @@ class AppSettings:
     content_libraries: tuple[str, ...] = ()
     daz_connection: DazConnection | None = None
     prepared_uv_size: int = 2048
+    last_product_folder: str = ""
 
     @property
     def effective_libraries(self) -> tuple[str, ...]:
@@ -85,6 +86,7 @@ class AppSettings:
             content_libraries=merge_libraries(library_paths),
             daz_connection=DazConnection.from_dict(raw.get("daz_connection")),
             prepared_uv_size=size if type(size) is int and size in (2048, 4096) else defaults.prepared_uv_size,
+            last_product_folder=str(raw.get("last_product_folder") or ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -99,6 +101,7 @@ class AppSettings:
                 "store_id": self.default_store.store_id,
             },
             "dim_downloads_folder": self.dim_downloads_folder,
+            "last_product_folder": self.last_product_folder,
             "lm_studio_base_url": self.lm_studio_base_url,
             "next_product_number": self.next_product_number,
             "ollama_base_url": self.ollama_base_url,

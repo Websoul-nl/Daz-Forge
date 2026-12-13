@@ -8,15 +8,14 @@ from typing import Callable
 from PySide6.QtCore import QObject, QSignalBlocker, Qt, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
+    QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QProgressBar, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
 from forge import product_workflow
-from forge.material_converter.character import UBER, UV_NAMES, PreparedTransfer, inspect_skin
+from forge.material_converter.character import UV_NAMES, PreparedTransfer
 from forge.analyzer.scan_progress import InspectionCancelled, ScanControl, ScanProgress
 from forge.library_setup import find_g9_library
-from forge.material_converter.pbr_presets import read_dson
 from forge.pose_converter.converter import PoseConversionPreset
 from forge.product_workflow import ProductExportResult, ProductInspection, TaskOption
 from forge.settings import AppSettings
@@ -71,6 +70,7 @@ class ProductWorker(QObject):
 
 class ProductPage(QWidget):
     busy_changed = Signal(bool)
+    source_folder_selected = Signal(str)
 
     def __init__(
         self,
@@ -98,8 +98,6 @@ class ProductPage(QWidget):
         self._inspection_stop: Event | None = None
         self._suggested_name = ""
         self._task_options: tuple[TaskOption, ...] = ()
-        self._task_choices: dict[str, set[str]] = {}
-        self._skin_shaders: dict[tuple[Path, str], str] = {}
         self._retained = {}
 
         body = QWidget()
@@ -194,7 +192,6 @@ class ProductPage(QWidget):
         self.uv_combo.addItem("Choose source UV", None)
         for uv in UV_NAMES:
             self.uv_combo.addItem(uv, uv)
-        self.include_pbr = QCheckBox("Also export PBRSkin")
         form = QFormLayout()
         form.setHorizontalSpacing(12)
         form.setVerticalSpacing(7)
@@ -206,16 +203,15 @@ class ProductPage(QWidget):
         form.addRow("Pose &target", self.pose_target)
         form.addRow("S&kin preset", self.skin_combo)
         form.addRow("Source &UV", self.uv_combo)
-        form.addRow(self.include_pbr)
         self._form = form
         editor_layout.addLayout(form)
 
-        self.task_checks: dict[str, QCheckBox] = {}
+        self.task_counts: dict[str, QLabel] = {}
         self.task_status: dict[str, QLabel] = {}
         self._task_rows: dict[str, tuple[QWidget, QLabel]] = {}
         task_section = QVBoxLayout()
         task_section.setSpacing(3)
-        task_section.addWidget(heading("Export checklist", section=True))
+        task_section.addWidget(heading("Product contents", section=True))
         for index, key in enumerate(_TASK_KEYS):
             row = QWidget()
             if index % 2:
@@ -225,15 +221,14 @@ class ProductPage(QWidget):
             grid.setColumnMinimumWidth(0, 158)
             grid.setColumnMinimumWidth(1, 132)
             grid.setColumnStretch(2, 1)
-            check = QCheckBox()
+            count = _label()
             status = _label()
             description = _label(wrap=True)
             description.setProperty("forgeRole", "muted")
-            grid.addWidget(check, 0, 0)
+            grid.addWidget(count, 0, 0)
             grid.addWidget(status, 0, 1)
             grid.addWidget(description, 0, 2)
-            check.toggled.connect(lambda checked, task=key: self._task_toggled(task, checked))
-            self.task_checks[key] = check
+            self.task_counts[key] = count
             self.task_status[key] = status
             self._task_rows[key] = row, description
             task_section.addWidget(row)
@@ -354,11 +349,14 @@ class ProductPage(QWidget):
         self.source_label.setAccessibleDescription(str(self._source))
         self.inspect_button.show()
         self.footer.show()
+        if source.is_file():
+            self.source_folder_selected.emit(str(source.parent))
         self.inspect_source()
         return True
 
     def _browse_source(self) -> None:
-        start = str(self._source.parent) if self._source else ""
+        folder = self._source.parent if self._source else configured_path(self._settings().last_product_folder)
+        start = str(folder) if folder is not None and folder.is_dir() else ""
         file_name, _ = QFileDialog.getOpenFileName(self, "Select Product", start, "DAZ products (*.dsx *.zip)")
         if file_name:
             self.set_source(Path(file_name))
@@ -420,8 +418,6 @@ class ProductPage(QWidget):
     def _clear_inspection(self) -> None:
         self.inspection = None
         self._task_options = ()
-        self._task_choices.clear()
-        self._skin_shaders.clear()
         self.editor.hide()
         self.output_row.hide()
         self.scan_counter.clear()
@@ -435,13 +431,16 @@ class ProductPage(QWidget):
         self._remember_edits()
         self._clear_inspection()
         source = self._source
-        libraries = tuple(Path(root).expanduser() for root in self._settings().effective_libraries)
+        settings = self._settings()
+        libraries = tuple(Path(root).expanduser() for root in settings.effective_libraries)
+        connection = getattr(settings, "daz_connection", None)
+        catalog = {"cloud_content": Path(connection.cloud_content)} if connection and connection.cloud_content else {}
         self._inspection_stop = stop = Event()
         self._start(
             "Inspection", "Inspecting product...",
             lambda progress, notify: self._workflow.inspect_product(
                 source, libraries=libraries, progress=progress,
-                control=ScanControl(notify=notify, cancelled=stop.is_set),
+                control=ScanControl(notify=notify, cancelled=stop.is_set), **catalog,
             ),
         )
 
@@ -465,14 +464,12 @@ class ProductPage(QWidget):
             ("token", self.repack_token_edit, original.token),
         )
         self._retained = {key: edit.text() for key, edit, initial in fields if edit.text() != initial}
-        self._retained.update(mode=self._mode(), preset=self._preset(),
-                              choices={mode: set(keys) for mode, keys in self._task_choices.items()})
+        self._retained.update(mode=self._mode(), preset=self._preset())
 
     def _apply_inspection(self, inspection: ProductInspection) -> None:
         self.inspection = inspection
         metadata = inspection.metadata
         edits, self._retained = self._retained, {}
-        self._task_choices.update(edits.get("choices", {}))
         self.generation_label.setText(f"Source generation: {inspection.generation}" if inspection.generation else "")
         self.vendor_edit.setText(edits.get("vendor", metadata.vendor))
         self.store_edit.setText(edits.get("store", metadata.store_id or self._settings().default_store.store_id))
@@ -506,7 +503,6 @@ class ProductPage(QWidget):
         self.name_edit.setText(edits.get("name", self._suggested_name))
         with QSignalBlocker(self.uv_combo):
             self.uv_combo.setCurrentIndex(0)
-        self.include_pbr.setChecked(False)
         self.editor.show()
         self.output_row.show()
         self.status.setText("Inspection complete")
@@ -523,7 +519,6 @@ class ProductPage(QWidget):
     def _skin_changed(self) -> None:
         with QSignalBlocker(self.uv_combo):
             self.uv_combo.setCurrentIndex(0)
-        self.include_pbr.setChecked(False)
         self._refresh_tasks()
 
     def _refresh_tasks(self) -> None:
@@ -543,27 +538,25 @@ class ProductPage(QWidget):
         )
         skin = self._skin() if mode == "convert" else None
         uv = self.uv_combo.currentData() if skin is not None else None
+        calibration = product_workflow.local_shape_calibration(self._token_registry_path)
+        shape_options = {"shape_calibration": calibration} if calibration else {}
         self._task_options = self._workflow.task_options(
             self.inspection, mode=mode, preset=self._preset(), skin=skin,
             g9_library=find_g9_library(self._settings().effective_libraries) if skin is not None else None, uv=uv,
             prepared_transfer=self._prepared_transfer() if skin is not None else None,
+            **shape_options,
         )
         options = {option.key: option for option in self._task_options}
-        excluded = self._task_choices.get(mode, set())
         for key, (row, description) in self._task_rows.items():
             option = options.get(key)
             row.setVisible(option is not None)
             if option is None:
                 continue
-            check = self.task_checks[key]
-            label = option.label.replace("&", "&&")
-            check.setText(f"{label} ({option.count})")
-            check.setToolTip(option.description)
-            check.setEnabled(option.ready)
-            with QSignalBlocker(check):
-                check.setChecked(option.ready and key not in excluded)
+            self.task_counts[key].setText(f"{option.label} ({option.count})")
+            parent = options.get(option.included_with)
+            included = parent is not None and parent.ready
             self.task_status[key].setText(option.status)
-            tone = ("ready" if option.ready else "handoff" if option.status in {"DAZ handoff", "Copy only"}
+            tone = ("ready" if option.ready or included else "handoff" if option.status in {"DAZ handoff", "Copy only"}
                     else "review" if option.status in {"Needs a choice", "Needs attention"} else "quiet")
             set_status_tone(self.task_status[key], tone)
             description.setText(option.description)
@@ -573,47 +566,22 @@ class ProductPage(QWidget):
         self._form.setRowVisible(self.skin_combo, mode == "convert" and len(self.inspection.skin_choices) > 1)
         candidate = next((choice for choice in self.inspection.skin_choices if choice.path == skin), None)
         self._form.setRowVisible(self.uv_combo, candidate is not None and candidate.source is None)
-        shader = candidate.source.shader if candidate is not None and candidate.source is not None else ""
-        if not shader and skin is not None and uv:
-            cache_key = skin, uv
-            if cache_key not in self._skin_shaders:
-                try:
-                    self._skin_shaders[cache_key] = inspect_skin(read_dson(skin), uv).shader
-                except (OSError, ValueError, KeyError):
-                    self._skin_shaders[cache_key] = ""
-            shader = self._skin_shaders[cache_key]
-        self._form.setRowVisible(
-            self.include_pbr, shader == UBER and "skin" in options and self.task_checks["skin"].isChecked()
-        )
         self._update_export()
 
-    def _task_toggled(self, key: str, checked: bool) -> None:
-        excluded = self._task_choices.setdefault(self._mode(), set())
-        if checked:
-            excluded.discard(key)
-        else:
-            excluded.add(key)
-        if key == "skin":
-            self._refresh_tasks()
-        else:
-            self._update_export()
-
-    def _selected_tasks(self) -> tuple[str, ...]:
-        return tuple(
-            option.key for option in self._task_options
-            if option.ready and self.task_checks[option.key].isChecked()
-        )
+    def _ready_tasks(self) -> tuple[str, ...]:
+        return tuple(option.key for option in self._task_options if option.ready)
 
     def _update_export(self) -> None:
         self.export_button.setEnabled(
             not self.is_running() and self.inspection is not None and bool(self.name_edit.text().strip())
-            and bool(self._selected_tasks()) and self._output_path() is not None
+            and bool(self._ready_tasks()) and self._output_path() is not None
+            and not any(option.count and option.status == "Needs a choice" for option in self._task_options)
         )
         self.output_edit.setPlaceholderText(str(self._output_path() or "Default export folder"))
         self._update_identity_preview()
 
     def _request(self):
-        tasks = self._selected_tasks()
+        tasks = tuple(option.key for option in self._task_options if option.count and not option.included_with)
         return self._workflow.ProductRequest(
             mode=self._mode(),
             metadata=replace(
@@ -627,7 +595,6 @@ class ProductPage(QWidget):
             tasks=tasks,
             preset=self._preset(),
             skin=self._skin() if "skin" in tasks else None,
-            include_pbr="skin" in tasks and not self.include_pbr.isHidden() and self.include_pbr.isChecked(),
             uv=self.uv_combo.currentData() if "skin" in tasks else None,
         )
 
@@ -637,11 +604,12 @@ class ProductPage(QWidget):
         preview = getattr(self._workflow, "preview_install_identities", None)
         if preview is None:
             return
-        if not self._selected_tasks() or not self.name_edit.text().strip():
+        tasks = self._ready_tasks()
+        if not tasks or not self.name_edit.text().strip():
             self.install_preview.clear()
             return
         try:
-            items = preview(self.inspection, self._request(), self._token_registry_path)
+            items = preview(self.inspection, replace(self._request(), tasks=tasks), self._token_registry_path)
         except (OSError, ValueError) as exc:
             self.install_preview.setText(str(exc))
             return
@@ -659,14 +627,18 @@ class ProductPage(QWidget):
         inspection = self.inspection
         request = self._request()
         output = self._output_path()
-        g9_library = find_g9_library(self._settings().effective_libraries) if "skin" in request.tasks else None
+        settings = self._settings()
+        g9_library = find_g9_library(settings.effective_libraries) if "skin" in request.tasks else None
         prepared_transfer = self._prepared_transfer() if "skin" in request.tasks else None
+        studio_options = ({"studio": Path(settings.daz_connection.profile.executable)}
+                          if "skin" in request.tasks and settings.daz_connection else {})
         self._clear_result()
         self._start(
             "Export", "Exporting product...",
             lambda progress, _: self._workflow.export_product(
                 inspection, request, output_dir=output, g9_library=g9_library,
                 token_registry_path=self._token_registry_path, progress=progress, prepared_transfer=prepared_transfer,
+                **studio_options,
             ),
         )
 

@@ -276,7 +276,8 @@ def extract_surfaces(
             continue
         parts = prop.split("/")
         if prop.startswith(_CHANNELS) and len(parts) >= 5:
-            channel_id, tail = _decode(parts[3]), parts[4:]
+            index = 4 if len(parts) >= 6 and parts[3] == "channels" else 3
+            channel_id, tail = _decode(parts[index]), parts[index + 1:]
             slot = None
         elif len(parts) >= 2 and parts[0] != "extra":
             channel_id, tail = _decode(parts[0]), parts[1:]

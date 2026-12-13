@@ -1298,6 +1298,7 @@ class MainWindow(QMainWindow):
             path_opener=self.output_folder_opener,
             workflow=product_workflow,
         )
+        self.product_page.source_folder_selected.connect(self._remember_product_folder)
         self.tabs.addTab(self.product_page, "Product")
         self.dim_packager_page = DimPackagerPage(self)
         self.detail_layout = self.dim_packager_page.detail_layout
@@ -1440,12 +1441,24 @@ class MainWindow(QMainWindow):
         if self.save_settings_from_page(page):
             page.start_prepare()
 
+    @Slot(str)
+    def _remember_product_folder(self, folder: str) -> None:
+        if folder == self.app_settings.last_product_folder:
+            return
+        updated = replace(self.app_settings, last_product_folder=folder)
+        try:
+            save_settings(self.settings_path, updated)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Product folder not saved: {exc}")
+        else:
+            self.app_settings = updated
+
     def save_settings_from_page(self, page: SettingsPage) -> bool:
         if self._analyzing or self.product_page.is_running() or self.character_conversion_page.is_running():
             page.save_status.setText("Wait for the current operation to finish before saving settings.")
             return False
         try:
-            updated = page.to_settings()
+            updated = replace(page.to_settings(), last_product_folder=self.app_settings.last_product_folder)
             save_settings(self.settings_path, updated)
         except (OSError, ValueError) as exc:
             page.save_status.setText(f"Settings not saved: {exc}")

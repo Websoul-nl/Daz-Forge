@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QSize, Qt, QUrl
 from PySide6.QtGui import QCloseEvent, QDropEvent, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog
 
 from forge.material_converter.character import PBR, UBER
 from forge.library_setup import BASE_ASSETS, G9_GEOMETRY, G9_UV
@@ -157,7 +157,8 @@ def test_product_default_drop_and_browse_clear_old_review(qapp, tmp_path, monkey
     assert page.image_edit.text() == str(tmp_path / "Product.png")
     assert page.generation_label.text() == "Source generation: G8"
     assert "not included" in page.diagnostics.text()
-    assert page.task_checks["package"].isChecked()
+    assert page.task_counts["package"].text() == "Original product (4)"
+    assert page._request().tasks == ("package",)
     assert page.export_button.isEnabled()
 
     page.mode_combo.setCurrentIndex(1)
@@ -182,6 +183,40 @@ def test_product_default_drop_and_browse_clear_old_review(qapp, tmp_path, monkey
     assert page.inspection is None
     assert page.editor.isHidden()
     assert page.status.text() == "Inspection failed: Invalid DSX"
+
+
+def test_product_picker_remembers_folder_across_launches(qapp, tmp_path, monkeypatch):
+    support = tmp_path / "Runtime" / "Support"
+    support.mkdir(parents=True)
+    source = support / "Pablo.dsx"
+    source.touch()
+    window = _window(tmp_path)
+    monkeypatch.setattr(window.product_page, "inspect_source", lambda: None)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(source), ""))
+    window.product_page.browse_button.click()
+    settings_path = tmp_path / "settings.json"
+    assert load_settings(settings_path).last_product_folder == str(support)
+    assert window.save_settings_from_page(window.settings_page)
+    window.close()
+
+    settings = load_settings(settings_path)
+    assert settings.last_product_folder == str(support)
+    starts = []
+
+    def cancel(_parent, _title, start, _filter):
+        starts.append(start)
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", cancel)
+    restarted = _window(tmp_path, app_settings=settings)
+    restarted.product_page.browse_button.click()
+    assert restarted.product_page._source is None
+    assert load_settings(settings_path).last_product_folder == str(support)
+    source.unlink()
+    support.rmdir()
+    restarted.product_page.browse_button.click()
+    assert starts == [str(support), ""]
+    restarted.close()
 
 
 def test_launcher_shows_product_first_and_draws_the_settings_icon(qapp, tmp_path, monkeypatch):
@@ -276,7 +311,35 @@ def test_product_counter_stop_and_following_zip_drop(qapp, tmp_path):
     window.close()
 
 
-def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, monkeypatch):
+def test_product_inventory_shows_included_accessories(qapp, tmp_path):
+    class HeadWearableWorkflow(FakeWorkflow):
+        def task_options(self, *args, **kwargs):
+            return tuple(
+                TaskOption("wardrobe", "Wardrobe & accessories", 2, "Included with Skin & makeup",
+                           included_with="skin") if option.key == "wardrobe" else option
+                for option in super().task_options(*args, **kwargs)
+            )
+
+    service = HeadWearableWorkflow(tmp_path, poses=False)
+    g9 = tmp_path / "G9"
+    for relative in (G9_GEOMETRY, G9_UV):
+        path = g9 / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    window = _window(tmp_path, product_workflow=service, app_settings=AppSettings(content_libraries=(str(g9),)))
+    page = window.product_page
+    page.set_source(tmp_path / "Mira.dsx")
+    _wait_for_job(page, qapp)
+    page.mode_combo.setCurrentIndex(1)
+    page.skin_combo.setCurrentIndex(page.skin_combo.findData(service.choice_paths[0]))
+    assert page.task_counts["wardrobe"].text() == "Wardrobe & accessories (2)"
+    assert page.task_status["wardrobe"].text() == "Included with Skin & makeup"
+    assert page._ready_tasks() == ("skin",)
+    assert "wardrobe" not in page._request().tasks
+    window.close()
+
+
+def test_all_product_tasks_are_sent_to_export_and_close_waits(qapp, tmp_path, monkeypatch):
     service = FakeWorkflow(tmp_path)
     g9, output = tmp_path / "G9", tmp_path / "Output"
     for relative in (G9_GEOMETRY, G9_UV):
@@ -296,28 +359,20 @@ def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, 
     assert page.pose_target.isHidden()
     assert "Target: Genesis 9" in page.generation_label.text()
     assert page.pose_target.count() == 1
-    assert not page.task_checks["shape"].isEnabled()
-    assert not page.task_checks["wardrobe"].isEnabled()
+    assert not page.findChildren(QCheckBox)
+    assert page.task_counts["shape"].text() == "Shape (1)"
+    assert page.task_counts["skin"].text() == "Skin & makeup (2)"
     assert page.task_status["wardrobe"].text() == "Copy only"
-    assert not page.task_checks["skin"].isChecked()
-    assert page.task_checks["poses"].isChecked()
-
-    page.task_checks["poses"].click()
+    assert page.task_status["skin"].text() == "Needs a choice"
+    assert page.task_status["poses"].text() == "Ready"
     assert not page.export_button.isEnabled()
     page.skin_combo.setCurrentIndex(page.skin_combo.findData(service.choice_paths[0]))
-    assert page.task_checks["skin"].isChecked()
-    assert not page.include_pbr.isHidden()
-    page.include_pbr.setChecked(True)
-    page.skin_combo.setCurrentIndex(page.skin_combo.findData(service.choice_paths[1]))
-    assert page.include_pbr.isHidden()
-    assert not page.include_pbr.isChecked()
-    page.skin_combo.setCurrentIndex(page.skin_combo.findData(service.choice_paths[0]))
-    page.include_pbr.setChecked(True)
+    assert page._ready_tasks() == ("skin", "poses")
     page.name_edit.setText("Mira Custom")
     page.mode_combo.setCurrentIndex(0)
     page.mode_combo.setCurrentIndex(1)
     assert page.name_edit.text() == "Mira Custom"
-    assert not page.task_checks["poses"].isChecked()
+    assert page.task_counts["poses"].text() == "Poses (1)"
     page.store_edit.setText("Custom Store")
     page.vendor_edit.setText("Custom Vendor")
     image = tmp_path / "Custom.jpg"
@@ -345,10 +400,10 @@ def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, 
     request, destination, base, registry, thread = service.export_calls[0]
     assert thread != get_ident()
     assert (destination, base, registry) == (output, g9, tmp_path / "tokens.json")
-    assert request.tasks == ("skin",)
+    assert request.tasks == ("shape", "skin", "poses", "wardrobe", "shaders")
     assert request.preset is PoseConversionPreset.G8_TO_G9
     assert request.skin == service.choice_paths[0]
-    assert request.include_pbr
+    assert not request.include_pbr
     assert request.metadata == ProductMetadata(
         "Mira Custom", "Custom Store", "Custom Vendor", ("A, Sr.", "B"), "42", "original-guid", image=str(image),
     )

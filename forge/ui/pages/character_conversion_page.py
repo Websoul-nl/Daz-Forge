@@ -342,6 +342,7 @@ class CharacterConversionPage(QWidget):
         options = {
             "character_name": self.name.text().strip(), "confirmed_uv": self._confirmed_uv(),
             "include_pbr": self.source.shader != PBR and self.include_pbr.isChecked(),
+            "include_attachment_materials": False,
             "variants_folder": Path(self.variants.text().strip()) if not self.product and self.variants.text().strip() else None,
             "character_product": self.product,
         }

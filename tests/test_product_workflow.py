@@ -2,6 +2,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
@@ -9,7 +10,10 @@ import pytest
 
 from forge.analyzer.gather import gather_dsx
 from forge.analyzer.scan_progress import ScanControl
-from forge.analyzer.support import parse_support_metadata
+from forge.analyzer.support import SupportAssetHint, parse_support_metadata
+from forge.material_converter.character import PBR, SkinSource
+from forge.material_converter.product import CharacterProduct, SkinCandidate
+from forge import product_workflow
 from forge.product_workflow import ProductRequest, export_product, inspect_product, suggest_output_name, task_options
 from forge.pose_converter.converter import PoseConversionPreset
 from forge.product_tokens import record_product_token_build, source_identity_from_path
@@ -74,6 +78,95 @@ def _output_support(zip_path):
         return parse_support_metadata(archive.read(name)), archive.namelist()
 
 
+def test_head_wearables_are_counted_and_included_with_g81_male_skin(tmp_path):
+    root = tmp_path / "Installed"
+    anatomy = "People/Genesis 8 Male/Anatomy/Pablo 8.1/"
+    beard, brows, shade = (anatomy + name for name in ("Beard.duf", "Eyebrows.duf", "Beard Color.duf"))
+    for path, surface in ((beard, "Beard"), (brows, "Eyebrows")):
+        _write(root / path, {"asset_info": {"type": "wearable"}, "scene": {
+            "nodes": [{"name": surface, "parent": "name://@selection:", "conform_target": "name://@selection:",
+                       "geometries": [{"id": "mesh"}]}],
+            "materials": [{"geometry": "#mesh", "groups": [surface]}],
+        }})
+    _write(root / shade, {"asset_info": {"type": "preset_hierarchical_material"}})
+    inspection = inspect_product(_manifest(root, name="Pablo 8.1", paths=(beard, brows, shade)))
+    assert {a.path for a in inspection.assets if a.category == "wardrobe" and a.head_wearable} == {beard, brows}
+    assert {a.path for a in inspection.assets if a.category == "skin"} == {shade}
+    candidate = SkinCandidate(root / shade, shade, SkinSource("G8.1", "Base 8.1 Male", PBR, None, False))
+    inspection = replace(inspection, skin_choices=(candidate,))
+    option = _options(inspection, "convert")["wardrobe"]
+    assert (option.count, option.status, option.included_with, option.ready) == (
+        2, "Included with Skin & makeup", "skin", False,
+    )
+    older = replace(candidate, source=replace(candidate.source, generation="G8", uv="Base Male"))
+    assert _options(replace(inspection, skin_choices=(older,)), "convert")["wardrobe"].included_with == "skin"
+
+
+def test_converted_material_dim_carries_product_categories_without_duplicate_skin(tmp_path, monkeypatch):
+    root, src = _mixed(tmp_path)
+    inspection = inspect_product(src)
+    source = SkinSource("G8.1", "Base 8.1 Male", PBR, None, False)
+    prefix = "/Default/Materials/Iray"
+    old = prefix + "/Masculine/Darius 8"
+    rows = (
+        ("Full Skin", "01 Skin - PBRSkin", "Skin", (f"{prefix}/Skin", f"{old}/Skin"), "Skin"),
+        ("Eye 01", "Eyes 01", "Eyes", (f"{prefix}/Eyes/Eye Colors", f"{old}/Eyes/Eye Colors"), "Eyes/Eye Colors"),
+        ("Eyebrow 01", "Eyebrow 01", "Eyebrows", (f"{old}/Eyebrows",), "Eyebrows"),
+        ("Beard 01", "Beard 01", "Beard", (f"{prefix}/Hair/Hair Colors",), "Facial Hair"),
+        ("Beard 02", "Beard 02", "Beard", (f"{old}/Facial Hair",), "Facial Hair"),
+        ("SSS Strong", "SSS Strong", "Skin Variant", (f"{old}/Settings",), "Settings"),
+        ("LIE", "Colorido", "LIE Overlay", (f"{old}/Makeup",), "Makeup"),
+        (None, "Full Mat", "Anatomical Elements", (), "Genitalia"),
+        (None, "Tear - Default", "Tear", (), "Eyes/Tears"),
+    )
+    labels = []
+    hints = []
+    preset_metadata = {}
+    expected = {}
+    conversion = tmp_path / "Conversion"
+    hierarchical = {"Eyebrow 01", "Beard 01"}
+    hmat_type = "Preset/Materials/Hierarchical/MDL"
+    for original, name, role, categories, suffix in rows:
+        path = f"People/Genesis 9/Materials/Darius 9/{name}.duf"
+        asset_type = "preset_hierarchical_material" if name in hierarchical else "preset_material"
+        _write(conversion / "Content" / path, {"asset_info": {"type": asset_type}, "scene": {"materials": []}})
+        label = f"People/Genesis 8 Male/Materials/Iray/{original}.duf"
+        if original:
+            labels.append((root / label, label))
+            source_type = hmat_type if role == "Beard" else ""
+            hints.append((label, SupportAssetHint(label, content_type=source_type, audience="General",
+                                                  categories=categories, userwords=("test",))))
+        preset_metadata[path] = {"category": role, "source": str(root / label) if original else None}
+        expected[name + ".duf"] = (f"{prefix}/Masculine/Darius 9/{suffix}",)
+    selected = SkinCandidate(*labels[0], source)
+    character = CharacterProduct(src, root, "Darius 8", (selected,), (), (), variant_labels=tuple(labels))
+    inspection = replace(inspection, skin_choices=(selected,), character=character,
+                         scan=replace(inspection.scan, declared_hints=tuple(hints)))
+    report = _write(conversion / "Review.json", {"preset_metadata": preset_metadata, "review": []})
+    monkeypatch.setattr(product_workflow, "convert_character",
+                        lambda *args, **kwargs: SimpleNamespace(folder=conversion, report=report))
+    edited = replace(inspection.metadata, name="Darius 9")
+    request = ProductRequest("convert", edited, ("skin",), skin=selected.path)
+    destination = tmp_path / "Packages"
+    destination.mkdir()
+    metadata = dict(product_name="Darius 9", store_id="DAZ 3D", store_prefix="IM",
+                    product_token="90000000", global_id=GUID)
+
+    zip_path, _ = product_workflow._build_material_dim(
+        inspection, request, metadata, destination, None, lambda _: None, None, conversion,
+    )
+
+    product, _ = _output_support(zip_path)
+    assert {Path(asset.path).name: asset.categories for asset in product.assets if asset.path.endswith(".duf")} == expected
+    content_types = {Path(asset.path).stem: asset.content_type for asset in product.assets
+                     if asset.path.endswith(".duf")}
+    assert {name for name, kind in content_types.items() if kind == hmat_type} == hierarchical
+    assert content_types["Beard 02"] == "Preset/Materials"
+    eyes = next(asset for asset in product.assets if asset.path.endswith("Eyes 01.duf"))
+    assert eyes.userwords == ("test",)
+    assert eyes.compatibilities == ("/Genesis 9",)
+
+
 def test_convert_selected_pose_with_original_metadata_while_other_categories_need_attention(tmp_path):
     root, src = _mixed(tmp_path, missing=True)
     preview = inspect_product(src)
@@ -111,6 +204,30 @@ def test_convert_selected_pose_with_original_metadata_while_other_categories_nee
     assert report["install_identities"][0]["product_token"] == product.product_token
     assert parse_support_metadata(src.read_bytes()).product_name == "Darius 8"
     assert (root / POSE).is_file()
+
+
+def test_full_product_keeps_only_ready_skin_package_at_export_root(tmp_path, monkeypatch):
+    _, src = _mixed(tmp_path)
+    inspection = inspect_product(src)
+    monkeypatch.setattr(product_workflow, "task_options", lambda *args, **kwargs: (
+        product_workflow.TaskOption("shape", "Shape", 1, "DAZ handoff"),
+        product_workflow.TaskOption("skin", "Skin & makeup", 1, "Ready"),
+    ))
+
+    def package_skin(inspection, request, metadata, target, *args):
+        package = target / "Mira.zip"
+        with ZipFile(package, "w") as archive:
+            archive.writestr("Manifest.dsx", "<DAZInstallManifest/>")
+        return package, {"presets": ["Skin.duf"], "review": []}
+
+    monkeypatch.setattr(product_workflow, "_converted_material_package", package_skin)
+    request = ProductRequest("convert", replace(inspection.metadata, name="Mira"), ("shape", "skin"))
+    result = export_product(inspection, request, output_dir=tmp_path / "Output")
+    shape, skin = result.outcomes
+    assert (shape.status, skin.status) == ("Needs review", "Converted")
+    assert skin.files == (result.folder / "Mira.zip",)
+    assert skin.files[0].is_file() and result.report.is_file()
+    assert not (result.folder / "skin").exists()
 
 
 def test_repack_round_trip_keeps_identity_and_literal_filenames(tmp_path):

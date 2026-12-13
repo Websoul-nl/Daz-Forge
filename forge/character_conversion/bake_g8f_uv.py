@@ -145,6 +145,22 @@ def _write_tangents(payload, zone, size, geometry, uv):
     return {"coverage": coverage, "normal_coverage": normal_coverage}
 
 
+def bake_male_on_female(path, size, src, src_uv, dst, dst_uv, fit, anatomy):
+    from forge.character_conversion.bake_anatomy import bake_anatomy
+    from forge.character_conversion.bake_welded_female import validate_stock_weld
+    from forge.character_conversion.bake_welded_male import bake_male_maps
+    from forge.material_converter.graft_joins import internal_layout
+
+    validate_stock_weld(src, anatomy[0])
+    rest = np.asarray(dst["vertices"]["values"])
+    src_coords = np.asarray(src["vertices"]["values"])
+    fitted = np.asarray(fit)
+    refinements = bake_male_maps(size, src, src_uv, dst, dst_uv, rest, fitted, anatomy, "Body")
+    refinements.update(internal_layout(*anatomy[2:], size))
+    report = bake_anatomy(path, size, src_coords, dst, dst_uv, rest, fitted, anatomy, refinements=refinements)
+    return {**report, "mapping": MALE_GRAFT_MAPPING}
+
+
 def bake(inputs):
     paths = inputs["assets"]
     payload, size = Path(inputs["payload"]), inputs["size"]
@@ -230,6 +246,19 @@ def bake(inputs):
             cross = {"error": str(exc)}
             _status(f"Female graft for the male body not prepared: {exc}")
         (payload / "female-on-male-report.json").write_text(json.dumps(cross), encoding="utf-8")
+    if cross_paths := inputs.get("male_on_female"):
+        _status("Calibrating the Genesis 8.1 male graft for the female body...")
+        try:
+            grafts = [read_dson(Path(cross_paths[f"{side}_{kind}"]))[key][0]
+                      for side in ("source", "target")
+                      for kind, key in (("geometry", "geometry_library"), ("uv", "uv_set_library"))]
+            fit = female_fit_vertices(Path(cross_paths["female_fit"]), dst_geo)
+            cross = bake_male_on_female(payload / "male_on_female_uv.npz", size, src_geo, src_uv, dst_geo, dst_uv,
+                                        fit, grafts)
+        except (ValueError, OSError, KeyError, RuntimeError, IndexError) as exc:
+            cross = {"error": str(exc)}
+            _status(f"Male graft for the female body not prepared: {exc}")
+        (payload / "male-on-female-report.json").write_text(json.dumps(cross), encoding="utf-8")
     slots = DONORS if profile.generation == "G8" else {zone: slot for slot, zone in profile.slots.items()}
     slot_count = max(slots.values())
     capacity = 8 if slot_count < 8 else 16

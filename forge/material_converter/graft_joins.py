@@ -1,4 +1,4 @@
-"""Local color and lighting continuity at the stock G9 male graft UV split."""
+"""Local color and lighting continuity at internal graft texture joins."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -229,3 +229,24 @@ def match_internal_join(pixels, field, *, color, protected=None):
     if color:
         rgb = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4) * active[:, 3:4]
     pixels[y, x, :3] = rgb
+
+
+def match_internal_edge(pixels, field, *, protected=None):
+    """Make the two UV charts agree at the edge, with a narrow interior fade."""
+    from .atlas import sample
+
+    (y, x), (partner, inward), _, weight, distance = field
+    amount = weight * smooth((38 - distance) / 34)
+    take = (amount > 0) & (pixels[y, x, 3] >= .995)
+    if protected is not None:
+        take &= ~protected
+    if not take.any():
+        return
+    offset = np.clip(distance[take], 1.5, 12) / 2048
+    paired = sample(pixels, partner[take] + offset[:, None] * inward[take])
+    valid = paired[:, 3] >= .995
+    y, x = y[take][valid], x[take][valid]
+    opacity = amount[take][valid, None].astype(np.float32)
+    # Keep the opposite chart and the body-weld layer unchanged.
+    rgb = paired[valid, :3] * (pixels[y, x, 3:4] / paired[valid, 3:4])
+    pixels[y, x, :3] = pixels[y, x, :3] * (1 - opacity) + rgb * opacity

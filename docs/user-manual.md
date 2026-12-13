@@ -81,17 +81,18 @@ Road Trip file.
    selected product. **Stop** cancels the inspection without keeping a partial
    review. ZIP inspection does not extract the archive.
 2. Choose **Repack as-is** for a package of the original owned files, or
-   **Convert** for supported tasks. Ready tasks are initially checked. Uncheck
-   any you don't need. Choose a full skin only when the product has multiple
-   choices, and confirm the UV only if the preset doesn't identify it.
+   **Convert** to run all supported conversions for the product. **Product
+   contents** shows counts and readiness; the rows aren't selectable.
+   Choose a full skin only when the product has multiple choices, and
+   confirm the UV only if the preset doesn't identify it.
 3. Edit the **Product name** before exporting. A confirmed G8-to-G9
    conversion can suggest **Darius 9** for **Darius 8**. **Product details**
    lets you edit the output store, vendor, artists, and product image without
    changing the source metadata. A repack keeps the original install
    identity when available; a conversion uses a separate identity.
 4. Click **Export Product**. Open the export folder or `Review.json` to see
-   what was copied, converted, or needs attention. When selecting both poses
-   and materials, Forge writes separate DIM ZIPs in the same export folder.
+   what was copied, converted, or needs attention. When both poses and
+   materials can be converted, Forge writes separate DIM ZIPs in the same export folder.
    The report records both the source metadata and the output identities.
 
 **Copy only** means the original assets are eligible for a repack, not that
@@ -104,8 +105,10 @@ changes the installed files and does not overwrite previous Product exports.
 ZIP inputs support repacking and supported pose conversion. To convert a
 skin from a ZIP, install it and drop the product's DSX instead.
 
-Use the specialist tabs for loose folders, ZIPs, or DUFs, detailed Smart
-Content review, UV overrides, or the rigging script.
+Use **Character Conversion** for materials only; that export leaves out
+fitted beard and eyebrow wearables and their color presets. Use the other
+specialist tabs for pose-only conversions, loose folders, detailed Smart
+Content review, or UV and rigging workflows.
 
 ## Settings And Defaults
 
@@ -161,8 +164,24 @@ Stop leaves completed jobs and any previous atlases in place.
 Both conversion tabs match the detected figure and UV layout, prefer the
 selected resolution, and use the other resolution only if it is the only
 one prepared for that profile. One resolution per profile is enough.
+During export, Forge fills coverage gaps on toe skin and toenails as separate
+surfaces. For leg base color, it uses Blender and the installed stock figures
+to match each toe to its source digit. Existing atlases remain usable and
+are not rewritten. If that optional Blender pass cannot run, Forge still
+repairs coverage and records the limitation in the export report.
 **Check Prep** shows readiness for all profiles at both sizes, including
 whether optional Anatomical Elements need to be prepared or refreshed.
+Forge's calibration references use the stock Genesis figures, clones, UVs,
+and matching accessories from your mapped DAZ libraries. A named character
+is used only when it is the product you chose to convert, never as a shared
+reference. If a stock component is missing, Forge reports or skips that
+component instead of substituting a named character.
+Prepare Forge also keeps verified accessory lookups when the data folder has
+an `accessory-transfers` collection. Use the same profile folder names and
+manifest format as a standard UV bundle; only the accessory files and their
+SHA-256 entries are needed. Forge checks that they match the figure and UVs.
+These private lookups are not part of the public app and are not baked by
+Prepare Forge yet, even if the stock accessory meshes are installed.
 Use the info button next to the status to see the atlas locations
 and copy or open the cache folder. To back up the atlases, keep the whole
 `prepared-uv` directory including its current pointer files. This is
@@ -192,6 +211,12 @@ Male, prepare its Genesis 8.1 Male UV profile again with the stock
 **Genesis 9 Female AE** assets available. Forge evaluates the regular
 female fit and registers it to the stock graft for male. It preserves
 the outer weld and does not change the existing male graft mapping.
+For a Genesis 8.1 Female character with male graft materials, prepare the
+matching Genesis 8.1 Female UV profile with **Genesis 8.1 Male Genitalia
+for Female** and **Genesis 9 Male AE** installed. Its separate lookup
+matches the female Body at the weld and uses the male graft's fold and
+internal UV seam corrections. The source product must supply the graft
+materials, using the stock male-for-female UV set.
 Conversion packages material presets and textures, not DAZ
 geometry. Fit the matching native G9 graft, apply the converted skin, then
 apply the AE preset. Missing assets, custom UVs and unsupported map
@@ -204,6 +229,15 @@ the welded female graft keeps at least the selected atlas resolution. Base-color
 that are opaque over their UV coverage export as quality-90 JPEGs.
 Maps with meaningful alpha, overlays, and data maps such as bump, normal,
 roughness, and masks remain lossless PNGs.
+
+For supported Genesis 8.1 Male beard and eyebrow wearables, **Product >
+Convert** fits the attachments via the Genesis 9 male clone in a
+separate DAZ Studio session. The DIM export contains the new fitted wearables
+and their hierarchical materials. Select Genesis 9 to load the wearables
+and to apply their colors. This keeps the original UVs and does not change
+the installed product or your current DAZ scene. If Forge cannot verify a
+converted wearable, it keeps the original fitted material preset and notes
+the reason in the review report.
 
 Default store is `LOCAL USER`. This is the safest choice for private packages because DAZ Studio can rewrite unknown custom stores to `LOCAL USER` if you edit and save product metadata inside DAZ.
 

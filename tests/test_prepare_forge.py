@@ -1,4 +1,5 @@
 import json
+import hashlib
 from threading import Event
 
 import numpy as np
@@ -10,11 +11,41 @@ from forge.character_conversion.prepare import (
     prepare_transfer, prepared_transfers, resolution_cache, scene_assets,
 )
 from forge.library_setup import BASE_ASSETS, G9_GEOMETRY, G9_UV
+from forge.character_conversion.prepare import add_accessory_parts
 from forge.material_converter.character import SkinSource, TransferBundle, UBER, compatible_prepared_transfer
 from forge.settings import AppSettings
 
 
 CLONE = G9_GEOMETRY.parent / "Morphs/Daz 3D/Clones/CloneGenesis8Female.dsf"
+
+
+@pytest.mark.parametrize("spec", ATLAS_PROFILES.values(), ids=lambda spec: spec.key)
+def test_accessories_extend_only_the_matching_prepared_profile(tmp_path, spec):
+    profile = {"schema": "daz-forge-uv-transfer/1", "generation": spec.generation,
+               "source_uv": spec.source_uv, "target_uv": "Base Multi UDIM"}
+    library = tmp_path / "accessory-transfers"
+    bundle = library / spec.folder
+    bundle.mkdir(parents=True)
+    target = tmp_path / "prepared"
+    target.mkdir()
+    payload = b"fixture transfer"
+    (bundle / "eyes_uv.npz").write_bytes(payload)
+    manifest = {**profile, "parts": {"Head": {"file": "head_uv.npz"}}}
+    seed = {**profile, "parts": {"Eyes": {"file": "eyes_uv.npz", "slots": {"1": "Irises"}},
+                                 "Anatomy": {"file": "do_not_import.npz", "slots": {}}},
+            "sha256": {"eyes_uv.npz": hashlib.sha256(payload).hexdigest()}}
+    (bundle / "manifest.json").write_text(json.dumps({**seed, "source_uv": "Other"}))
+    with pytest.raises(ValueError, match="does not match"):
+        add_accessory_parts(target, manifest, library)
+    (bundle / "manifest.json").write_text(json.dumps(seed))
+    (bundle / "eyes_uv.npz").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="could not be verified"):
+        add_accessory_parts(target, manifest, library)
+    assert not list(target.iterdir())
+    (bundle / "eyes_uv.npz").write_bytes(payload)
+    assert add_accessory_parts(target, manifest, library) == ("Eyes",)
+    assert manifest["parts"].keys() == {"Head", "Eyes"}
+    assert (target / "eyes_uv.npz").read_bytes() == payload
 
 
 def _install(root, *paths):
@@ -111,7 +142,13 @@ def test_failed_automatic_female_fit_keeps_active_pointer(tmp_path, monkeypatch)
     pointer.write_text("a" * 32)
     monkeypatch.setattr(prep, "scene_assets", lambda *_: object())
     monkeypatch.setattr(prep, "find_blender", lambda: tmp_path / "blender")
-    monkeypatch.setattr(prep, "anatomical_transfer_assets", lambda *_: {"target_geometry": tmp_path / "graft"})
+    requests = []
+
+    def grafts(libraries, gender, **options):
+        requests.append((gender, options))
+        return {"target_geometry": tmp_path / "graft"}
+
+    monkeypatch.setattr(prep, "anatomical_transfer_assets", grafts)
 
     def fail(stage, assets, libraries, stop, progress):
         assert stage.parent == pointer.parent
@@ -120,6 +157,7 @@ def test_failed_automatic_female_fit_keeps_active_pointer(tmp_path, monkeypatch)
     monkeypatch.setattr(prep, "_evaluate_female_fit", fail)
     with pytest.raises(ValueError, match="DAZ fit failed"):
         prepare_transfer((), settings, 2048, Event(), profile="g81f")
+    assert requests == [("Female", {}), ("Female", {"male_on_female": True})]
     assert list(pointer.parent.iterdir()) == [pointer]
     assert pointer.read_text() == "a" * 32
 

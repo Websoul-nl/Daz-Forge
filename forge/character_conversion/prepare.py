@@ -27,6 +27,7 @@ FEMALE_FIT_SCENE = _HERE / "female_ae_calibration.duf"
 _FEMALE_FIT_SCRIPT = _HERE / "evaluate_female_ae_fit.dsa"
 SIZES = (2048, 4096)
 PARTS = ("Head", "Body", "Arms", "Legs")
+ACCESSORY_PARTS = ("Eyes", "Mouth", "MouthCavity", "Lashes", "Tear", "Fingernails", "Toenails")
 PROFILE = "g8-base-female-to-g9"
 RECIPE = 1
 ANATOMY_JOIN_RECIPE = 6
@@ -34,6 +35,8 @@ MALE_GRAFT_MAPPING = "welded-rim-fold-internal-v1"
 FEMALE_ANATOMY_JOIN_RECIPE = 4
 FEMALE_ON_MALE_RECIPE = 2
 FEMALE_ON_MALE_PART = "FemaleAnatomyForMale"
+MALE_ON_FEMALE_RECIPE = 1
+MALE_ON_FEMALE_PART = "MaleAnatomyForFemale"
 
 
 @dataclass(frozen=True)
@@ -247,6 +250,51 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def add_accessory_parts(payload: Path, manifest: dict, library: Path) -> tuple[str, ...]:
+    """Publish only verified accessory maps for this exact source and target UV."""
+    spec = next((row for row in ATLAS_PROFILES.values()
+                 if (row.generation, row.source_uv) == (manifest["generation"], manifest["source_uv"])), None)
+    if spec is None:
+        raise ValueError("Unsupported accessory transfer profile.")
+    root = library.resolve()
+    folder = (root / spec.folder).resolve()
+    if not folder.is_relative_to(root):
+        raise ValueError("Accessory transfer folder leaves the selected library.")
+    source = folder / "manifest.json"
+    if not source.is_file():
+        return ()
+    data = read_dson(source)
+    if any(data.get(key) != manifest[key] for key in ("schema", "generation", "source_uv", "target_uv")):
+        raise ValueError("Accessory transfer does not match the prepared figure and UVs.")
+    parts = {zone: data["parts"][zone] for zone in ACCESSORY_PARTS
+             if zone in data["parts"] and zone not in manifest["parts"]}
+    hashes = {}
+    for zone, part in parts.items():
+        if not isinstance(part.get("slots"), dict):
+            raise ValueError(f"{zone}: missing accessory donor slots.")
+        for key in ("file", "normal_transform"):
+            if key not in part and key == "normal_transform":
+                continue
+            name = part.get(key)
+            if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]+\.npz", name):
+                raise ValueError(f"{zone}: invalid accessory map path.")
+            transfer = (folder / name).resolve()
+            if not transfer.is_relative_to(folder) or not transfer.is_file():
+                raise ValueError(f"{zone}: missing accessory map {name}.")
+            digest = _digest(transfer)
+            if digest != data.get("sha256", {}).get(name) or (payload / name).exists():
+                raise ValueError(f"{zone}: accessory map could not be verified: {name}.")
+            hashes[name] = digest
+    for name in hashes:
+        shutil.copyfile(folder / name, payload / name)
+    manifest["parts"].update(parts)
+    manifest.setdefault("sha256", {}).update(hashes)
+    if parts:
+        manifest["accessory_source"] = "Verified local accessory transfers"
+        manifest["scope"] = "Skin, optional matching Anatomical Elements, and verified local accessory transfers."
+    return tuple(parts)
+
+
 def _female_fit_scene(stock):
     document = read_dson(FEMALE_FIT_SCENE)
     nodes = document["scene"]["nodes"]
@@ -313,6 +361,8 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
     anatomy = anatomical_transfer_assets(libraries, spec.gender)
     female_on_male = (anatomical_transfer_assets(libraries, spec.gender, female_on_male=True)
                       if (spec.gender, spec.generation) == ("Male", "G8.1") else {})
+    male_on_female = (anatomical_transfer_assets(libraries, spec.gender, male_on_female=True)
+                      if (spec.gender, spec.generation) == ("Female", "G8.1") else {})
     female = spec.gender == "Female"
     blender = find_blender()
     root = resolution_cache(settings_file, size)
@@ -324,9 +374,13 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
         stage = Path(temp)
         payload = stage / spec.folder
         payload.mkdir()
-        if female and anatomy:
+        if female and (anatomy or male_on_female):
             options = {"studio": studio} if studio is not None else {}
-            anatomy["female_fit"] = _evaluate_female_fit(stage, assets, libraries, stop, progress, **options)
+            fit = _evaluate_female_fit(stage, assets, libraries, stop, progress, **options)
+            if anatomy:
+                anatomy["female_fit"] = fit
+            if male_on_female:
+                male_on_female["female_fit"] = fit
         if female_on_male:
             reference = anatomical_transfer_assets(libraries, "Female")
             try:
@@ -345,6 +399,7 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
             "payload": str(payload), "size": size, "profile": profile,
             "anatomy": {key: str(path) for key, path in anatomy.items()},
             "female_on_male": {key: str(path) for key, path in female_on_male.items()},
+            "male_on_female": {key: str(path) for key, path in male_on_female.items()},
         }
         inputs = stage / "inputs.json"
         inputs.write_text(json.dumps(arguments), encoding="utf-8")
@@ -405,6 +460,11 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
         if "surface_texels" in cross_qa and (payload / "female_on_male_uv.npz").is_file():
             parts[FEMALE_ON_MALE_PART] = {"file": "female_on_male_uv.npz", "join_recipe": FEMALE_ON_MALE_RECIPE,
                                         "slots": {1: "Genitalia", 2: "Body"}}
+        male_cross_report = payload / "male-on-female-report.json"
+        male_cross_qa = json.loads(male_cross_report.read_text(encoding="utf-8")) if male_cross_report.is_file() else {}
+        if male_cross_qa.get("mapping") == MALE_GRAFT_MAPPING and (payload / "male_on_female_uv.npz").is_file():
+            parts[MALE_ON_FEMALE_PART] = {"file": "male_on_female_uv.npz", "join_recipe": MALE_ON_FEMALE_RECIPE,
+                                        "slots": {1: "Genitalia"}, "mapping": MALE_GRAFT_MAPPING, "rim_body": "Body"}
         manifest = {
             "schema": "daz-forge-uv-transfer/1", "generation": spec.generation, "source_uv": spec.source_uv,
             "target_uv": "Base Multi UDIM", "forge_recipe": RECIPE, "resolution": size, "parts": parts,
@@ -420,6 +480,18 @@ def prepare_transfer(libraries, settings_file: Path, size: int, stop: Event, pro
             manifest["female_on_male"] = {**cross_qa, "input_sha256": {
                 name: _digest(path) for name, path in female_on_male.items()
             }}
+        if male_cross_qa:
+            manifest["male_on_female"] = {**male_cross_qa, "input_sha256": {
+                name: _digest(path) for name, path in male_on_female.items()
+            }}
+        try:
+            accessories = add_accessory_parts(payload, manifest, settings_file.parent / "accessory-transfers")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            manifest["accessory_warning"] = str(exc)
+            progress(f"Accessory lookups not added: {exc}")
+        else:
+            if accessories:
+                progress("Added verified accessory lookups: " + ", ".join(accessories))
         (payload / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if stop.is_set():
             raise PrepareCancelled

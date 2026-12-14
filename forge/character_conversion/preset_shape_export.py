@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 import re
 from urllib.parse import quote
 from zipfile import BadZipFile

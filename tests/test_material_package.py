@@ -109,6 +109,7 @@ def test_streamed_package_closure_icons_manifest_and_hash(library) -> None:
     assert result.sha256 == hashlib.sha256(output.read_bytes()).hexdigest()
     assert not output.with_name(output.name + ".partial").exists()
     with ZipFile(output) as archive:
+        assert archive.comment == b""
         assert archive.testzip() is None
         assert len(archive.namelist()) == result.archive_file_count
         assert set(archive.namelist()) == {"Manifest.dsx", "Supplement.dsx", *result.installed_files}

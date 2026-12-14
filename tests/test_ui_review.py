@@ -2,6 +2,7 @@ import json
 import os
 import re
 from pathlib import Path
+from time import sleep
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -206,14 +207,14 @@ def test_main_window_styles_regular_dropdowns_like_inputs(qapp) -> None:
     assert "chevron-down.svg" in style
 
 
-def test_main_window_has_accessible_cog_settings_tab(qapp) -> None:
+def test_main_window_has_accessible_cog_in_top_right_corner(qapp) -> None:
     window = MainWindow(available_model_providers=())
     index = window.tabs.indexOf(window.settings_page)
-    assert index == window.tabs.count() - 1
-    assert not window.tabs.tabIcon(index).isNull()
-    assert window.tabs.tabBar().accessibleTabName(index) == "Settings"
-    assert window.tabs.tabToolTip(index) == "Settings"
-    assert window.tabs.cornerWidget(Qt.Corner.TopRightCorner) is None
+    assert index == -1 and window.tabs.count() == 4
+    assert not window.settings_button.icon().isNull()
+    assert window.settings_button.accessibleName() == "Settings"
+    assert window.settings_button.toolTip() == "Settings"
+    assert window.settings_button.parentWidget() is window.tabs.cornerWidget(Qt.Corner.TopRightCorner)
 
 
 def test_settings_page_saves_recommended_defaults(qapp, tmp_path: Path) -> None:
@@ -223,21 +224,21 @@ def test_settings_page_saves_recommended_defaults(qapp, tmp_path: Path) -> None:
         app_settings=AppSettings(
             default_store=StoreSettings("LOCAL USER", "LOCAL USER", "LU"),
             next_product_number=90000000,
+            default_daz_library=str(tmp_path / "Daz Library"),
+            default_staging_folder=str(tmp_path / "Staging"),
+            preserve_staging=True,
         ),
         settings_path=settings_path,
     )
 
     dialog = window.create_settings_page()
-    dialog.default_daz_library_edit.setText(str(tmp_path / "Daz Library"))
     dialog.dim_downloads_folder_edit.setText(str(tmp_path / "DIM Downloads"))
     dialog.default_output_folder_edit.setText(str(tmp_path / "Package Output"))
-    dialog.default_staging_folder_edit.setText(str(tmp_path / "Staging"))
     dialog.default_store_combo.setCurrentText("Renderosity")
     dialog.default_store_prefix_edit.setText("RND")
     dialog.next_product_number_edit.setText("90000042")
     dialog.lm_studio_base_url_edit.setText("http://127.0.0.1:1234/v1")
     dialog.ollama_base_url_edit.setText("http://127.0.0.1:11434")
-    dialog.preserve_staging_checkbox.setChecked(True)
 
     window.save_settings_from_page(dialog)
 
@@ -255,18 +256,13 @@ def test_settings_page_saves_recommended_defaults(qapp, tmp_path: Path) -> None:
     assert window.app_settings == saved
 
 
-def test_settings_page_labels_daz_library_as_clean_test_library(qapp) -> None:
+def test_settings_page_hides_unused_fields(qapp) -> None:
     window = MainWindow(available_model_providers=())
 
     dialog = window.create_settings_page()
 
-    assert dialog.test_library_label.text() == "Test library"
-    assert "clean DAZ content library" in dialog.test_library_label.toolTip()
-    assert "not your main content library" in dialog.default_daz_library_edit.toolTip()
-    assert not dialog.default_daz_library_edit.isEnabled()
-    assert not dialog.default_staging_folder_edit.isEnabled()
-    assert "uses its own temporary folders" in dialog.default_staging_folder_edit.toolTip()
-    assert dialog.default_daz_library_edit.placeholderText() == "Optional clean DAZ test library"
+    assert not hasattr(dialog, "default_daz_library_edit")
+    assert not hasattr(dialog, "default_staging_folder_edit")
     assert not hasattr(dialog, "default_store_code_edit")
 
 
@@ -324,7 +320,8 @@ def test_packager_page_uses_product_and_selected_file_inspector_tabs(qapp) -> No
     assert _has_ancestor(page.selected_file_actions_label, page.selected_file_tab)
     assert _has_ancestor(window.source_edit, page.source_toolbar)
     assert _has_ancestor(window.analyze_button, page.source_toolbar)
-    assert page.footer_layout.itemAt(page.footer_layout.count() - 1).layout() is page.package_action_bar
+    assert _has_ancestor(window.build_package_button, page.export_panel)
+    assert page.export_panel.isHidden()
 
 
 def test_dsx_source_shows_gather_and_populates_preview(qapp, tmp_path: Path) -> None:
@@ -475,6 +472,10 @@ def test_pose_converter_prefills_readable_product_name_from_support_file(qapp, t
 @pytest.mark.parametrize("suffix", [".dsx", ".zip", ""])
 def test_source_drop_routes_to_active_tab(qapp, tmp_path: Path, monkeypatch, converter_tab, suffix) -> None:
     source = tmp_path / ("Product" + suffix)
+    if suffix:
+        source.touch()
+    else:
+        source.mkdir()
     calls = []
     window = MainWindow(available_model_providers=())
     monkeypatch.setattr(window, "set_pose_source_path", lambda path: calls.append(("pose", path)))
@@ -536,10 +537,17 @@ def test_pose_converter_drop_and_build_installed_dsx(qapp, tmp_path: Path) -> No
     window.dropEvent(event)
     window.pose_output_edit.setText(str(tmp_path / "packages"))
     window.pose_convert_button.click()
+    for _ in range(500):
+        if window._package_thread is None:
+            break
+        qapp.processEvents()
+        sleep(.01)
+    assert window._package_thread is None
 
     assert "Converted 1 pose file(s)" in window.pose_status_text.toPlainText()
     archive_path = next((tmp_path / "packages").glob("*.zip"))
     with ZipFile(archive_path) as archive:
+        assert archive.comment == b"Packed with Daz Forge"
         assert "Content/People/Genesis 9/Poses/Carry/Pose.duf" in archive.namelist()
 
 
@@ -849,7 +857,7 @@ def test_dim_packager_preserves_manual_token_on_build(qapp, tmp_path: Path) -> N
     window.token_edit.setText("12345678")
     window.build_current_package()
 
-    output = tmp_path / "Daz Forge Packages"
+    output = tmp_path / "Daz Forge Exports"
     assert not list(output.glob("*.json"))
     with ZipFile(next(output.glob("*.zip"))) as archive:
         support_xml = archive.read("Content/Runtime/Support/LOCAL_USER_12345678_Manual_Hero.dsx").decode("utf-8")
@@ -1296,14 +1304,12 @@ def test_main_window_package_actions_are_bottom_accent_and_open_output(qapp, tmp
     window.set_source_path(source)
 
     assert window.build_package_button.objectName() == "primaryBuildPackageButton"
-    assert window.go_to_output_folder_button.text() == "Go to Output Folder"
-    assert window.dim_packager_page.footer_layout.itemAt(
-        window.dim_packager_page.footer_layout.count() - 1
-    ).layout() is window.package_action_bar
+    assert window.go_to_output_folder_button.text() == "Open Export Folder"
+    assert _has_ancestor(window.go_to_output_folder_button, window.dim_packager_page.export_panel)
 
     window.open_output_folder()
 
-    assert opened == [tmp_path / "Daz Forge Packages"]
+    assert opened == [tmp_path / "Daz Forge Exports"]
 
 
 def test_main_window_prefills_product_metadata_from_support_file(qapp, tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import errno
 import json
 import os
@@ -13,7 +14,12 @@ import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from forge.analyzer.source import SourceFile, SourceScan, read_source_file
+from forge.cancellation import copy_checked, no_cancel
+from forge.packager.dim_split import DIM_MAX_ARCHIVE_BYTES, split_dim_package
 from forge.packager.identity import DimPackageIdentity, dim_package_identity
+
+
+DIM_ARCHIVE_COMMENT = b"Packed with Daz Forge"
 
 
 @dataclass(frozen=True)
@@ -23,6 +29,11 @@ class DimPackageResult:
     support_path: str
     installed_files: tuple[str, ...]
     skipped_existing_support_files: tuple[str, ...]
+    additional_zip_paths: tuple[Path, ...] = ()
+
+    @property
+    def zip_paths(self) -> tuple[Path, ...]:
+        return (self.zip_path, *self.additional_zip_paths)
 
 
 def build_dim_package(
@@ -32,12 +43,15 @@ def build_dim_package(
     *,
     overwrite: bool = False,
     identity: DimPackageIdentity | None = None,
+    check_cancel=no_cancel,
 ) -> DimPackageResult:
-    """Build a DIM ZIP, replacing an existing package only with ``overwrite=True``.
+    """Build a DIM package, splitting archives at the DIM size limit.
 
     A selected identity or an explicit product package_version uses shared DIM
     identity rules. Unversioned callers retain their legacy naming and metadata.
     """
+    check_cancel()
+    copy_payload = shutil.copyfileobj if check_cancel is no_cancel else partial(copy_checked, check_cancel=check_cancel)
     if not isinstance(overwrite, bool):
         raise TypeError("overwrite must be a bool")
     if scan.hard_errors:
@@ -120,13 +134,16 @@ def build_dim_package(
     )
     os.close(descriptor)
     temporary_path = Path(temporary_name)
+    zip_paths = (zip_path,)
     try:
         with ExitStack() as stack:
             source_zip = stack.enter_context(ZipFile(scan.source_path)) if scan.source_kind == "zip" else None
             archive = stack.enter_context(ZipFile(temporary_path, "w", ZIP_DEFLATED))
+            archive.comment = DIM_ARCHIVE_COMMENT
             archive.writestr("Manifest.dsx", manifest_xml)
             archive.writestr("Supplement.dsx", supplement_xml)
             for archive_path in installed_files:
+                check_cancel()
                 if archive_path in file_payloads:
                     archive.writestr(archive_path, file_payloads[archive_path])
                     continue
@@ -137,7 +154,7 @@ def build_dim_package(
                     source_member = source_zip.getinfo(source_file.source_path)
                     member.file_size = source_member.file_size
                     with source_zip.open(source_member) as input_file, archive.open(member, "w") as output:
-                        shutil.copyfileobj(input_file, output)
+                        copy_payload(input_file, output)
                 else:
                     location = (
                         Path(source_file.source_path) if scan.source_kind == "dsx"
@@ -146,8 +163,13 @@ def build_dim_package(
                     with location.open("rb") as input_file:
                         member.file_size = os.fstat(input_file.fileno()).st_size
                         with archive.open(member, "w") as output:
-                            shutil.copyfileobj(input_file, output)
-        if overwrite:
+                            copy_payload(input_file, output)
+        check_cancel()
+        if temporary_path.stat().st_size >= DIM_MAX_ARCHIVE_BYTES:
+            zip_paths = split_dim_package(temporary_path, output_folder, package_name=zip_path.name,
+                                          max_bytes=DIM_MAX_ARCHIVE_BYTES, overwrite=overwrite,
+                                          check_cancel=check_cancel)
+        elif overwrite:
             os.replace(temporary_path, zip_path)
         elif os.name == "nt":
             # Windows rename fails if the destination appeared during the build.
@@ -167,11 +189,12 @@ def build_dim_package(
         pass
 
     return DimPackageResult(
-        zip_path=zip_path,
-        package_name=zip_path.name,
+        zip_path=zip_paths[0],
+        package_name=zip_paths[0].name,
         support_path=support_content_path,
         installed_files=installed_files,
         skipped_existing_support_files=tuple(skipped_support_files),
+        additional_zip_paths=zip_paths[1:],
     )
 
 

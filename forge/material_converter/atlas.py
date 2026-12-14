@@ -49,7 +49,7 @@ def opaque_color_coverage(pixels: np.ndarray, ids: np.ndarray) -> bool:
     return any_covered
 
 
-def write_base_color_jpeg(path: Path, pixels: np.ndarray) -> None:
+def write_color_jpeg(path: Path, pixels: np.ndarray) -> None:
     encoded = np.empty((*pixels.shape[:2], 3), dtype=np.uint8)
     source = pixels[::-1]
     for start in range(0, len(source), 64):
@@ -60,13 +60,22 @@ def write_base_color_jpeg(path: Path, pixels: np.ndarray) -> None:
     write_texture_jpeg(path, encoded)
 
 
-def write_pixels(path: Path, pixels: np.ndarray, color: bool) -> None:
-    data = pixels.copy() if color else pixels
-    if color:
-        data[..., :3] = _srgb(pixels)
-    if not np.isfinite(data).all():
-        raise ValueError("Texture contains nonfinite pixels")
-    data = np.ascontiguousarray(np.rint(np.clip(data[::-1], 0, 1) * 65535).astype(np.uint16))
+def write_pixels(path: Path, pixels: np.ndarray, color: bool, *, bits: int = 16) -> None:
+    if bits not in (8, 16):
+        raise ValueError("PNG textures must have 8 or 16 bits per channel")
+    data = np.empty(pixels.shape, dtype=np.uint8 if bits == 8 else np.uint16)
+    scale = np.iinfo(data.dtype).max
+    source = pixels[::-1]
+    for start in range(0, len(source), 64):
+        rows = slice(start, start + 64)
+        original = source[rows]
+        if not np.isfinite(original).all():
+            raise ValueError("Texture contains nonfinite pixels")
+        if color:
+            data[rows, :, :3] = np.rint(np.clip(_srgb(original), 0, 1) * scale)
+            data[rows, :, 3] = np.rint(np.clip(original[..., 3], 0, 1) * scale)
+        else:
+            data[rows] = np.rint(np.clip(original, 0, 1) * scale)
     srgb = QColorSpace(QColorSpace.NamedColorSpace.SRgb) if color else None
     write_texture_png(path, data, color_space=srgb)
 

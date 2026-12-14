@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from forge.ui.theme import heading
+from forge.ui.widgets.workflow import ExportDestination, POSE_SOURCE, SourcePicker
 
 
 class PoseConverterPage(QWidget):
@@ -29,35 +30,35 @@ class PoseConverterPage(QWidget):
         layout.setSpacing(10)
         layout.addWidget(heading("Pose conversion"))
 
+        self.source_picker = SourcePicker(
+            POSE_SOURCE, lambda path: controller.set_pose_source_path(path),
+            busy=controller._shared_busy, selection=controller.pose_source_edit,
+        )
+        layout.addWidget(self.source_picker)
+
+        self.options = QWidget()
+        options = QVBoxLayout(self.options)
+        options.setContentsMargins(0, 0, 0, 0)
         preset_bar = QHBoxLayout()
-        preset_bar.addWidget(QLabel("Convert poses"))
+        direction = QLabel("Convert &poses")
+        direction.setBuddy(controller.pose_preset_combo)
+        preset_bar.addWidget(direction)
         preset_bar.addWidget(controller.pose_preset_combo, 1)
-        layout.addLayout(preset_bar)
-
-        source_bar = QHBoxLayout()
-        source_bar.addWidget(controller.pose_source_edit, 1)
-        source_bar.addWidget(controller.pose_browse_source_button)
-        layout.addLayout(source_bar)
-
-        output_bar = QHBoxLayout()
-        output_bar.addWidget(controller.pose_output_edit, 1)
-        output_bar.addWidget(controller.pose_browse_output_button)
-        output_bar.addWidget(controller.pose_open_output_button)
-        layout.addLayout(output_bar)
+        options.addLayout(preset_bar)
 
         product_bar = QHBoxLayout()
         product_label = QLabel("Product")
         product_label.setBuddy(controller.pose_product_name_edit)
         product_bar.addWidget(product_label)
         product_bar.addWidget(controller.pose_product_name_edit, 1)
-        layout.addLayout(product_bar)
+        options.addLayout(product_bar)
 
         identity = QToolButton()
         identity.setText("Package identity")
         identity.setCheckable(True)
         identity.setArrowType(Qt.ArrowType.RightArrow)
         identity.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        layout.addWidget(identity, alignment=Qt.AlignmentFlag.AlignLeft)
+        options.addWidget(identity, alignment=Qt.AlignmentFlag.AlignLeft)
         metadata_panel = QWidget()
         metadata_panel.hide()
         identity.toggled.connect(metadata_panel.setVisible)
@@ -84,13 +85,29 @@ class PoseConverterPage(QWidget):
         metadata_layout.addLayout(guid_bar, 3, 3)
         metadata_layout.setColumnStretch(1, 1)
         metadata_layout.setColumnStretch(3, 1)
-        layout.addWidget(metadata_panel)
-
-        controller.pose_status_text.setReadOnly(True)
-        layout.addWidget(heading("Conversion status", section=True))
-        layout.addWidget(controller.pose_status_text, 1)
+        options.addWidget(metadata_panel)
+        layout.addWidget(self.options)
+        self.options.hide()
 
         action_bar = QHBoxLayout()
-        action_bar.addStretch(1)
+        self.destination = ExportDestination(lambda: controller.app_settings, override=controller.pose_output_edit)
+        action_bar.addWidget(self.destination, 1)
         action_bar.addWidget(controller.pose_convert_button)
-        layout.addLayout(action_bar)
+        options.addLayout(action_bar)
+
+        self.status_heading = heading("Conversion status", section=True)
+        self.status_heading.hide()
+        layout.addWidget(self.status_heading)
+        controller.pose_status_text.setReadOnly(True)
+        controller.pose_status_text.hide()
+        layout.addWidget(controller.pose_status_text)
+        result_bar = QHBoxLayout()
+        result_bar.addStretch(1)
+        result_bar.addWidget(controller.pose_open_output_button)
+        result_bar.addWidget(controller.pose_send_button)
+        layout.addLayout(result_bar)
+        layout.addStretch(1)
+
+    def show_status(self, visible: bool) -> None:
+        self.status_heading.setVisible(visible)
+        self.controller.pose_status_text.setVisible(visible)

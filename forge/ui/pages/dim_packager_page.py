@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QTabWidget,
@@ -19,6 +20,15 @@ from PySide6.QtWidgets import (
 )
 
 from forge.ui.widgets.product_image import ProductImageDropZone
+from forge.ui.widgets.workflow import DIM_SOURCE, ExportDestination, SourcePicker
+
+
+def _scroll_pane(content: QWidget) -> QScrollArea:
+    pane = QScrollArea()
+    pane.setFrameShape(QFrame.Shape.NoFrame)
+    pane.setWidgetResizable(True)
+    pane.setWidget(content)
+    return pane
 
 
 class DimPackagerPage(QWidget):
@@ -51,20 +61,17 @@ class DimPackagerPage(QWidget):
         title.setProperty("forgeRole", "heading")
         layout.addWidget(title)
 
-        self.source_toolbar = QWidget()
-        source_bar = QHBoxLayout(self.source_toolbar)
-        source_bar.setContentsMargins(0, 0, 0, 0)
-        source_bar.setSpacing(8)
-        source_bar.addWidget(controller.source_edit, 1)
-        source_bar.addWidget(controller.browse_button)
-        source_bar.addWidget(controller.browse_file_button)
-        source_bar.addWidget(controller.analyze_button)
-        source_bar.addWidget(controller.gather_button)
+        self.source_picker = self.source_toolbar = SourcePicker(
+            DIM_SOURCE, lambda path: controller._select_dim_source(path),
+            busy=controller._shared_busy, selection=controller.source_edit,
+        )
+        self.source_picker.add_action(controller.analyze_button)
+        self.source_picker.add_action(controller.gather_button)
         layout.addWidget(self.source_toolbar)
 
         layout.addWidget(controller.summary_label)
 
-        review_splitter = QSplitter(Qt.Orientation.Horizontal)
+        review_splitter = self.review_splitter = QSplitter(Qt.Orientation.Horizontal)
         grid_container = QWidget()
         grid_layout = QVBoxLayout(grid_container)
         grid_layout.setContentsMargins(0, 0, 0, 0)
@@ -78,10 +85,10 @@ class DimPackagerPage(QWidget):
 
         self.inspector_tabs = QTabWidget()
         self.inspector_tabs.setMinimumWidth(380)
-        self.product_tab = self._build_product_tab()
-        self.product_image_tab = self._build_product_image_tab()
-        self.selected_file_tab = self._build_selected_file_tab()
-        self.gathered_files_tab = self._build_gathered_files_tab()
+        self.product_tab = _scroll_pane(self._build_product_tab())
+        self.product_image_tab = _scroll_pane(self._build_product_image_tab())
+        self.selected_file_tab = _scroll_pane(self._build_selected_file_tab())
+        self.gathered_files_tab = _scroll_pane(self._build_gathered_files_tab())
         self.inspector_tabs.addTab(self.product_tab, "Product")
         for pane, label, full_label in (
             (self.product_image_tab, "Image", "Product image"),
@@ -94,21 +101,39 @@ class DimPackagerPage(QWidget):
         review_splitter.addWidget(self.inspector_tabs)
         review_splitter.setSizes([920, 380])
         layout.addWidget(review_splitter, 1)
+        self.empty_space = QWidget()
+        layout.addWidget(self.empty_space, 1)
 
-        controller.issue_list.setMinimumHeight(108)
+        controller.issue_list.setFixedHeight(92)
         controller.issue_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         footer_container = QWidget()
         self.footer_layout = QVBoxLayout(footer_container)
         self.footer_layout.setContentsMargins(0, 0, 0, 0)
         self.footer_layout.setSpacing(8)
         self.footer_layout.addWidget(controller.issue_list)
+        self.export_panel = QWidget()
+        export_layout = QVBoxLayout(self.export_panel)
+        export_layout.setContentsMargins(0, 0, 0, 0)
         self.package_action_bar = QHBoxLayout()
         self.package_action_bar.addWidget(controller.mark_issue_reviewed_button)
-        self.package_action_bar.addStretch(1)
+        self.destination = ExportDestination(lambda: controller.app_settings)
+        self.package_action_bar.addWidget(self.destination, 1)
         self.package_action_bar.addWidget(controller.go_to_output_folder_button)
         self.package_action_bar.addWidget(controller.build_package_button)
-        self.footer_layout.addLayout(self.package_action_bar)
+        export_layout.addLayout(self.package_action_bar)
+        result_row = QHBoxLayout()
+        result_row.addStretch(1)
+        result_row.addWidget(controller.dim_send_button)
+        export_layout.addLayout(result_row)
+        self.footer_layout.addWidget(self.export_panel)
         layout.addWidget(footer_container)
+        self.show_review(False)
+        controller.issue_list.hide()
+
+    def show_review(self, reviewed: bool) -> None:
+        self.review_splitter.setVisible(reviewed)
+        self.export_panel.setVisible(reviewed)
+        self.empty_space.setVisible(not reviewed)
 
     def _build_product_tab(self) -> QWidget:
         controller = self.controller

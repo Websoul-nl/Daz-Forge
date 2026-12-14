@@ -3,8 +3,10 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Callable
 
+from forge.cancellation import OperationCancelled
 
-class InspectionCancelled(Exception):
+
+class InspectionCancelled(OperationCancelled):
     """The user stopped the inspection; no partial inventory should be used."""
 
 

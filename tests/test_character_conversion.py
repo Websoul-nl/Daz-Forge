@@ -1,6 +1,9 @@
 import json
 import os
-from pathlib import Path
+from copy import deepcopy
+from pathlib import Path, PurePosixPath
+from threading import Event
+from time import sleep
 from urllib.parse import unquote
 from zipfile import ZipFile
 
@@ -10,6 +13,8 @@ from PySide6.QtCore import QEventLoop, QMimeData, QPointF, QTimer, Qt, QUrl
 from PySide6.QtGui import QDropEvent, QFontDatabase
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog
 
+from forge.analyzer.scan_progress import ScanControl
+from forge.cancellation import Cancellation, OperationCancelled
 from forge.material_converter.atlas import read_pixels, write_pixels
 from forge.character_conversion.prepare import ANATOMY_JOIN_RECIPE
 from forge.library_setup import ANATOMICAL_ASSETS, G9_GEOMETRY, G9_UV
@@ -18,11 +23,14 @@ from forge.material_converter.character import (
 )
 from forge.material_converter.layered_color import as_native_lie_preset
 from forge.material_converter.g9_presets import G9_MALE_ANATOMY, G9_UNCIRCUMCISED_CONTROL
+from forge.material_converter.package import _references
 from forge.material_converter.pbr_presets import SurfaceMaterial, build_g9_material_preset, extract_surfaces, read_dson
 from forge.material_converter.product import load_character_product
 from forge.material_converter.source_iray import IRAY_UBER, build_g9_iray_uber_preset
+from forge.material_converter.skin_detail import NATIVE_DETAIL_DEPENDENCIES
 from forge.analyzer.support import parse_support_metadata
-from forge.product_workflow import ProductRequest, export_product, inspect_product
+from forge.product_workflow import ProductRequest, export_product, inspect_product, task_options
+from forge.pose_converter.converter import PoseConversionPreset
 from forge.ui.main_window import MainWindow
 from forge.ui.pages.character_conversion_page import CharacterConversionPage
 
@@ -36,7 +44,8 @@ def qapp():
 
 
 def test_export_rigging_from_character_tab_without_a_material_source(qapp, tmp_path, monkeypatch):
-    page = CharacterConversionPage(output=str(tmp_path))
+    page = CharacterConversionPage()
+    page.output.setText(str(tmp_path))
     monkeypatch.setattr(QInputDialog, "getText", lambda *args: ("My Character", True))
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(tmp_path / "Fit"), ""))
     assert not page.convert_button.isEnabled()
@@ -92,7 +101,7 @@ def test_mixed_product_exports_two_distinct_install_identities_with_source_artis
     assert all(m.store_id == "DAZ 3D" and m.vendor == "Vendor Name" and m.artists == ("Original Artist",)
                for m in emitted)
     material = next(m for m in emitted if m.product_name.endswith("Materials"))
-    assert any(h.categories == ("/Default/Materials/Darius",) and h.userwords == ("Darius",)
+    assert any(h.categories == ("/Default/Materials/Iray/Skin",) and h.userwords == ("Darius",)
                for h in material.assets)
     assert list((result.folder / "skin").iterdir()) == [result.outcomes[0].files[0]]
     skin_only = export_product(inspection, replace(request, tasks=("skin",)), output_dir=out,
@@ -260,6 +269,11 @@ def test_uber_primary_is_real_uber_and_pbr_requires_opt_in(trial):
         convert_character(presets/"Iray.duf", *args, character_name="Primary")
     optional = convert_character(presets/"Iray.duf", *args, character_name="With PBR", include_pbr=True)
     assert [Path(path).name for path in optional.presets] == ["01 Skin - Iray Uber.duf", "01 Skin - PBRSkin.duf"]
+    content = optional.folder / "Content"
+    uber, pbr = (_references(read_dson(content / preset))[0] for preset in optional.presets)
+    assert uber == pbr - NATIVE_DETAIL_DEPENDENCIES and len(uber) == 4
+    work = json.loads(optional.report.read_text())["skin_texture_work"]
+    assert work == {"reused_maps": 4, "projections": 4, "pbr_diffuse_bakes": 0}
 
 
 def test_pbr_does_not_export_uber_even_if_option_supplied(trial):
@@ -268,7 +282,8 @@ def test_pbr_does_not_export_uber_even_if_option_supplied(trial):
     assert [Path(path).name for path in result.presets] == ["01 Skin - PBRSkin.duf"]
 
 
-def test_texture_sizes_follow_the_maps_for_each_channel_and_keep_tangent_calibration(trial):
+@pytest.mark.parametrize("max_quality", [False, True])
+def test_texture_sizes_follow_the_maps_for_each_channel_and_keep_tangent_calibration(trial, max_quality):
     presets, library, transfer, out = trial
     skin = extract_surfaces(read_dson(presets / "Iray.duf"))
     color = np.full((2, 2, 4), .5, np.float32)
@@ -279,6 +294,9 @@ def test_texture_sizes_follow_the_maps_for_each_channel_and_keep_tangent_calibra
     write_pixels(library / "Runtime/Textures/LargeNormal.png", normal, False)
     for surface in skin.values():
         surface.channels["diffuse"]["image_file"] = "/Runtime/Textures/Small.png"
+        surface.channels["Translucency Color"] = {
+            "image_file": "/Runtime/Textures/Skin.png", "value": [1, 1, 1], "type": "color",
+        }
         surface.channels["Normal Map"] = {
             "image_file": "/Runtime/Textures/LargeNormal.png", "value": 1, "type": "float",
         }
@@ -296,18 +314,27 @@ def test_texture_sizes_follow_the_maps_for_each_channel_and_keep_tangent_calibra
         part["normal_transform"] = "frame.npz"
     manifest.write_text(json.dumps(profile))
 
-    result = convert_character(presets/"Iray.duf", library, transfer, out, character_name="Mixed Resolution")
-    sizes = json.loads(result.report.read_text())["texture_sizes"]
+    result = convert_character(presets/"Iray.duf", library, transfer, out, character_name="Mixed Resolution",
+                               max_texture_quality=max_quality)
+    report = json.loads(result.report.read_text())
+    assert report["texture_encoding"] == ("png8-lossless" if max_quality else "jpeg90-color-png8-data")
+    sizes = report["texture_sizes"]
     diffuse = [size for url, size in sizes.items() if "_diffuse_" in url]
+    translucency = [size for url, size in sizes.items() if "_Translucency_Color_" in url]
     normals = [size for url, size in sizes.items() if "_Normal_Map_" in url]
     assert diffuse == [[2, 2]] * 4
+    assert translucency == [[4, 4]] * 4
     assert normals == [[8, 8]] * 4
-    assert all(url.endswith(".jpg") for url in sizes if "_diffuse_" in url)
-    assert all(url.endswith(".png") for url in sizes if "_Normal_Map_" in url)
+    for url in sizes:
+        expected = ".png" if max_quality or "_Normal_Map_" in url else ".jpg"
+        assert url.endswith(expected)
+        if expected == ".png":
+            header = (result.folder / "Content" / url.lstrip("/")).read_bytes()[:25]
+            assert header.startswith(b"\x89PNG\r\n\x1a\n") and header[24] == 8
     head = next(url for url in sizes if "Head_Normal_Map_" in url)
     projected = read_pixels(result.folder/"Content"/head.lstrip("/"), False)
-    assert projected[4, 4, 0] == pytest.approx(.5, abs=.001)
-    assert projected[4, 4, 1] == pytest.approx(.7, abs=.001)
+    assert projected[4, 4, 0] == pytest.approx(.5, abs=.5 / 255 + 1e-5)
+    assert projected[4, 4, 1] == pytest.approx(.7, abs=.5 / 255 + 1e-5)
 
 
 @pytest.mark.parametrize(("alpha", "suffix"), [(1, ".jpg"), (0, ".png"), (.5, ".png")])
@@ -326,7 +353,7 @@ def test_base_color_jpeg_only_discards_transfer_coverage(trial, alpha, suffix):
         assert url.endswith(suffix)
         output = read_pixels(result.folder / "Content" / url.lstrip("/"), True)
         if suffix == ".png":
-            assert output[1, 1, 3] == pytest.approx(alpha, abs=.0001)
+            assert output[1, 1, 3] == pytest.approx(alpha, abs=.5 / 255 + 1e-5)
             assert output[1, 0, 3] == 0
 
 
@@ -420,6 +447,45 @@ def test_diffuse_overlay_projects_weight_or_disables_the_pair(trial, mode):
         assert "Disabled diffuse overlay" in result.report.read_text()
 
 
+def test_iray_emission_masks_non_emitting_donors_in_both_directions(trial):
+    presets, library, transfer, out = trial
+    src = presets / "Iray.duf"
+    base = read_dson(src)
+    surfaces = extract_surfaces(base)
+    for name in ("Face", "Torso"):
+        emits = name == "Face"
+        surfaces[name].channels.update({
+            "Emission Color": {"type": "color", "value": [.6] * 3 if emits else [0] * 3,
+                               "image_file": "/Runtime/Textures/Skin.png" if emits else None},
+            "Luminance": {"type": "float", "value": 500},
+            "Luminance Units": {"value": 3 if emits else 0},
+        })
+    doc = build_g9_iray_uber_preset(surfaces, asset_id="/People/Iray.duf")
+    for row in doc["scene"]["materials"]:
+        row["uv_set"] = base["scene"]["materials"][0]["uv_set"]
+    src.write_text(json.dumps(doc))
+    ids = np.tile([1, 1, 2, 2], (4, 1)).astype(np.uint8)
+    np.savez(transfer / "mixed.npz", uv=np.zeros((4, 4, 2), np.uint16), source_id=ids)
+    manifest = transfer / "G8 Base Male.json"
+    data = json.loads(manifest.read_text())
+    mixed = {"file": "mixed.npz", "slots": {"1": "Face", "2": "Torso"}}
+    data["parts"].update(Head=mixed, Body=mixed)
+    manifest.write_text(json.dumps(data))
+
+    pack = convert_character(src, library, transfer, out, character_name="Mixed Glow")
+    content = pack.folder / "Content"
+    exported = extract_surfaces(read_dson(content / pack.presets[0]))
+    for name in ("Head", "Body"):
+        surface = exported[name]
+        assert surface.channels["Luminance Units"]["value"] == 3
+        assert surface.channels["Luminance"]["value"] == 500
+        for key in ("Emission Color", "Luminance"):
+            binding = surface.images[surface.channels[key]["image"].removeprefix("#")]
+            pixels = read_pixels(content / unquote(binding["map"][0]["url"]).lstrip("/"), key == "Emission Color")
+            assert (pixels[:, :2, 0] > .1).all()
+            assert not pixels[:, 2:, :3].any()
+
+
 def test_skin_variant_edits_are_exported_and_matching_3delight_is_skipped(trial):
     presets, library, transfer, out = trial
     variants = presets / "Variants"
@@ -502,6 +568,375 @@ def test_transfer_discovery_accepts_old_and_new_paths_and_prefers_new(trial):
         TransferBundle(nested, SkinSource("G8.1", "Base Male", UBER, None, False))
 
 
+def _material_batch_fixture(trial, monkeypatch):
+    presets, library, transfer, out = trial
+    for relative in (G9_GEOMETRY, G9_UV):
+        target = library / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}")
+    authored = read_dson(presets / "Iray.duf")
+    skin_paths = ("Ceres/Base.duf", "Nari/Base.duf", "Nari/Unlabelled.duf", "Other/Female.duf")
+    variant_paths = ("Ceres/Makeup/No Brows.duf", "Nari/No Brows.duf", "Other/Only Here.duf")
+    for relative in skin_paths + variant_paths:
+        (presets / relative).parent.mkdir(parents=True, exist_ok=True)
+    for relative in skin_paths[:2]:
+        (presets / relative).write_text(json.dumps(authored))
+    for row in authored["scene"]["materials"]:
+        row.pop("uv_set")
+    (presets / skin_paths[2]).write_text(json.dumps(authored))
+    for row in authored["scene"]["materials"]:
+        row["uv_set"] = "/data/Daz 3D/Genesis 8/Female/UV Sets/DAZ 3D/Base/Base Female.dsf#Base Female"
+    (presets / skin_paths[3]).write_text(json.dumps(authored))
+    variant = build_g9_material_preset(
+        {"Face": SurfaceMaterial(channels={"Diffuse Overlay Weight": {"value": 0}})},
+        {"Face": "Face"}, asset_id="/People/Partial.duf", shader_url=None,
+    )
+    for relative in variant_paths:
+        (presets / relative).write_text(json.dumps(variant))
+    dsx = library / "Runtime/Support/Example.dsx"
+    dsx.parent.mkdir()
+    assets = "".join(f'<Asset VALUE="/People/{path}"/>' for path in skin_paths + variant_paths)
+    dsx.write_text(f'<ContentDBInstall><Products><Product VALUE="Batch 8"><Assets>{assets}'
+                   '</Assets></Product></Products></ContentDBInstall>')
+    monkeypatch.setattr("forge.product_workflow.BUNDLED_TRANSFERS", transfer)
+    monkeypatch.setattr("forge.material_converter.character.BUNDLED_TRANSFERS", transfer)
+    return inspect_product(dsx), library, out
+
+
+def test_product_batches_compatible_skins_in_one_dim_with_family_variants_and_shared_maps(trial, monkeypatch):
+    product, library, out = _material_batch_fixture(trial, monkeypatch)
+    assert len(product.skin_choices) == 4
+    assert product.skin_choices[2].source is None
+    task = next(option for option in task_options(
+        product, mode="convert", preset=PoseConversionPreset.G8_TO_G9, skin=None, g9_library=library,
+    ) if option.key == "skin")
+    assert task.ready and "2 of 4" in task.description
+    assert task.setup_profile == "g8f"
+    job = ProductRequest("convert", product.metadata, ("skin",), uv="Base Male")
+    result = export_product(product, job, output_dir=out, g9_library=library)
+    outcome, = result.outcomes
+    archive_path, = outcome.files
+    assert outcome.status == "Needs review"
+    report = json.loads(result.report.read_text())
+    assert len(report["install_identities"]) == 1
+    detail = report["task_details"]["skin"]
+    skins = {row["source"]: row for row in detail["skins"]}
+    assert skins["People/Other/Female.duf"]["status"] == "Skipped"
+    assert "Prepare this Genesis base" in skins["People/Other/Female.duf"]["reason"]
+    assert skins["People/Nari/Unlabelled.duf"]["details"]["detected"]["uv"] == "Base Male"
+    assert skins["People/Ceres/Base.duf"]["details"]["skin_texture_work"]["projections"] == 4
+    for path in ("People/Nari/Base.duf", "People/Nari/Unlabelled.duf"):
+        assert skins[path]["details"]["skin_texture_work"] == {
+            "reused_maps": 4, "projections": 0, "pbr_diffuse_bakes": 0,
+        }
+    assert any("Other/Only Here" in row["target"] for row in detail["review"])
+    with ZipFile(archive_path) as archive:
+        members = set(archive.namelist())
+        assert len([member for member in members if member.endswith(".dsx") and "/Support/" in member]) == 1
+        full = sorted(member for member in members if PurePosixPath(member).name.startswith("01 Skin - ")
+                      and member.endswith(" - Iray Uber.duf"))
+        assert [PurePosixPath(member).name for member in full] == [
+            "01 Skin - Ceres Base - Iray Uber.duf", "01 Skin - Nari Base - Iray Uber.duf",
+            "01 Skin - Nari Unlabelled - Iray Uber.duf",
+        ]
+        assert [member.split("/")[-3:-1] for member in full] == [
+            ["Ceres", "Base"], ["Nari", "Base"], ["Nari", "Unlabelled"],
+        ]
+        variants = [member.split("/Skin Variants/")[0].split("/")[-2:]
+                    for member in members if member.endswith("/No Brows.duf")]
+        assert sorted(variants) == [["Ceres", "Base"], ["Nari", "Base"]]
+        maps = []
+        for path in full:
+            doc = json.loads(archive.read(path))
+            assert unquote(doc["asset_info"]["id"]) == "/" + path.removeprefix("Content/")
+            refs, _ = _references(doc)
+            assert refs and all(f"Content/{ref}" in members for ref in refs)
+            maps.append(refs)
+        assert maps[0] == maps[1] == maps[2]
+        assert {member for member in members if member.startswith("Content/Runtime/Textures/")} == {
+            f"Content/{ref}" for ref in maps[0]
+        }
+
+    quick = export_product(product, ProductRequest("convert", product.metadata, ("skin",),
+                                                  skin=product.skin_choices[1].path),
+                           output_dir=out, g9_library=library)
+    with ZipFile(quick.outcomes[0].files[0]) as archive:
+        assert sum(name.endswith("/01 Skin - Iray Uber.duf") for name in archive.namelist()) == 1
+
+
+@pytest.mark.parametrize("max_quality", [False, True])
+def test_product_batch_reuses_pbr_bakes_but_rebakes_changed_inputs(trial, monkeypatch, max_quality):
+    presets, library, transfer, out = trial
+    product, _, _ = _material_batch_fixture(trial, monkeypatch)
+    uv = read_dson(presets / "Iray.duf")["scene"]["materials"][0]["uv_set"]
+    schema_file = library / SHADER_FILE
+    schema = extract_surfaces(read_dson(schema_file))["PBRSkin"]
+    schema.channels["Translucency Enable"] = {"value": True, "type": "bool"}
+    schema_file.write_text(json.dumps(build_g9_material_preset(
+        {"PBRSkin": schema}, {"PBRSkin": "PBRSkin"}, asset_id="/People/Schema.duf",
+    )))
+    defaults = {
+        "Thin Walled": False, "Cutout Opacity": 1, "Refraction Weight": 0,
+        "Base Mixing": 0, "Base Color Effect": 1, "Translucency Weight": .60,
+        "Metallic Weight": 0, "Diffuse Overlay Weight": 0, "Diffuse Strength": 1, "Diffuse Weight": 1,
+        "SSS Reflectance Tint": [1, .9, .8],
+    }
+    changed_color = np.broadcast_to(np.array([.2, .4, .6, 1], np.float32), (4, 4, 4))
+    write_pixels(library / "Runtime/Textures/Alt.png", changed_color, True)
+    for relative in ("Ceres/Base.duf", "Nari/Base.duf", "Nari/Unlabelled.duf"):
+        rows = extract_surfaces(read_dson(presets / "Iray.duf"))
+        for surface in rows.values():
+            surface.channels.update({key: {
+                "value": value,
+                "type": "color" if isinstance(value, list) else "bool" if type(value) is bool else "float",
+            } for key, value in defaults.items()})
+        if relative == "Nari/Unlabelled.duf":
+            rows["Face"].channels["Translucency Weight"]["value"] = .25
+            diffuse = rows["Torso"].channels["diffuse"]
+            diffuse.pop("image", None)
+            diffuse["image_file"] = "/Runtime/Textures/Alt.png"
+        doc = build_g9_iray_uber_preset(rows, asset_id=f"/People/{relative}")
+        for row in doc["scene"]["materials"]:
+            row["uv_set"] = uv
+        (presets / relative).write_text(json.dumps(doc))
+    product = inspect_product(product.source)
+    request = ProductRequest("convert", product.metadata, ("skin",), include_pbr=True, max_texture_quality=max_quality)
+    result = export_product(product, request, output_dir=out, g9_library=library)
+    report = json.loads(result.report.read_text())["task_details"]["skin"]
+    skins = {row["source"]: row for row in report["skins"] if row["status"] == "Converted"}
+    expected = {"Ceres/Base": (8, 4), "Nari/Base": (0, 0), "Nari/Unlabelled": (3, 2)}
+    for name, (projections, bakes) in expected.items():
+        work = skins[f"People/{name}.duf"]["details"]["skin_texture_work"]
+        assert work["projections"] == projections
+        assert work["pbr_diffuse_bakes"] == bakes
+        assert skins[f"People/{name}.duf"]["details"]["texture_encoding"] == (
+            "png8-lossless" if max_quality else "jpeg90-color-png8-data"
+        )
+
+    def split_maps(doc, read):
+        bound = {}
+        for zone, surface in extract_surfaces(doc).items():
+            for key in ("diffuse", "Translucency Weight"):
+                prop = surface.channels[key]
+                url = prop.get("image_file")
+                if prop.get("image"):
+                    url = surface.images[prop["image"].removeprefix("#")]["map"][0]["url"]
+                bound[zone, key] = prop["value"], read(unquote(url).lstrip("/"))
+        return bound
+
+    with ZipFile(result.outcomes[0].files[0]) as archive:
+        assert archive.testzip() is None
+        members = set(archive.namelist())
+        refs_by_skin = {}
+        docs = {}
+        for name in expected:
+            pbr_path, = (path for path in members if f"/{name}/01 Skin" in path and path.endswith(" - PBRSkin.duf"))
+            docs[name] = json.loads(archive.read(pbr_path))
+            refs, _ = _references(docs[name])
+            refs -= NATIVE_DETAIL_DEPENDENCIES
+            assert refs and all(f"Content/{ref}" in members for ref in refs)
+            refs_by_skin[name] = refs
+        assert refs_by_skin["Ceres/Base"] == refs_by_skin["Nari/Base"]
+        changed = refs_by_skin["Nari/Unlabelled"] - refs_by_skin["Nari/Base"]
+        # A changed translucency value keeps the Head color; new Body pixels affect both maps.
+        extension = "png" if max_quality else "jpg"
+        assert {Path(ref).name for ref in changed} == {
+            "Batch9_Head_SplitWeight_1001.png", f"Batch9_Body_SplitColor_1002.{extension}", "Batch9_Body_SplitWeight_1002.png",
+        }
+        for name, doc in docs.items():
+            baseline = convert_character(
+                presets / f"{name}.duf", library, transfer, out, character_name=name.replace("/", " "),
+                include_pbr=True, max_texture_quality=max_quality,
+            )
+            content = baseline.folder / "Content"
+            assert split_maps(doc, lambda ref: archive.read(f"Content/{ref}")) == split_maps(
+                read_dson(content / baseline.presets[1]), lambda ref: (content / ref).read_bytes()
+            )
+
+
+def test_product_batch_keeps_successes_when_one_skin_fails_to_convert(trial, monkeypatch):
+    product, library, out = _material_batch_fixture(trial, monkeypatch)
+
+    def convert(preset, *args, **kwargs):
+        if preset.parent.name == "Ceres":
+            raise ValueError("fixture cannot read a texture")
+        return convert_character(preset, *args, **kwargs)
+
+    monkeypatch.setattr("forge.product_workflow.convert_character", convert)
+    result = export_product(product, ProductRequest("convert", product.metadata, ("skin",)),
+                            output_dir=out, g9_library=library)
+    outcome, = result.outcomes
+    assert outcome.status == "Needs review" and len(outcome.files) == 1
+    report = json.loads(result.report.read_text())
+    records = {row["source"]: row for row in report["task_details"]["skin"]["skins"]}
+    assert records["People/Ceres/Base.duf"]["reason"] == "fixture cannot read a texture"
+    assert records["People/Nari/Base.duf"]["status"] == "Converted"
+    assert records["People/Nari/Unlabelled.duf"]["status"] == "Skipped"
+    with ZipFile(outcome.files[0]) as archive:
+        assert any("/Nari/Base/" in member for member in archive.namelist())
+        assert not any("/Ceres/" in member for member in archive.namelist())
+
+
+def test_cancelling_product_batch_does_not_publish_or_reserve_an_install_identity(trial, monkeypatch):
+    product, library, out = _material_batch_fixture(trial, monkeypatch)
+    existing = out / "Earlier Export"
+    existing.mkdir()
+    (existing / "Keep.txt").write_text("keep")
+    registry = out.parent / "tokens.json"
+    stop = Cancellation()
+
+    def progress(message):
+        if message.startswith("Skin 2/"):
+            stop.request()
+
+    with pytest.raises(OperationCancelled):
+        export_product(product, ProductRequest("convert", product.metadata, ("skin",)),
+                       output_dir=out, g9_library=library, token_registry_path=registry,
+                       progress=progress, control=ScanControl(cancelled=stop.requested))
+    assert list(out.iterdir()) == [existing]
+    assert (existing / "Keep.txt").read_text() == "keep"
+    assert not registry.exists()
+
+
+def test_skin_only_keeps_the_skin_routes_and_omits_separate_presets(trial):
+    presets, library, transfer, out = trial
+    dsx = _make_product(presets, library)
+    normal = convert_character(presets / "Iray.duf", library, transfer, out,
+                               character_name="Example", product_dsx=dsx)
+    assert any(path.endswith("/T04.duf") for path in normal.presets)
+    result = convert_character(presets / "Iray.duf", library, transfer, out,
+                               character_name="Example", product_dsx=dsx, skin_only=True, include_pbr=True)
+    assert result.folder.name == "Example G9 - Skin Only"
+    assert {Path(path).name for path in result.presets} == {
+        "01 Skin - Iray Uber.duf", "01 Skin - PBRSkin.duf",
+    }
+    assert json.loads(result.report.read_text())["export_scope"] == "skin_only"
+    with ZipFile(result.archive) as archive:
+        members = archive.namelist()
+        assert not any(name.endswith("/T04.duf") for name in members)
+        assert sum(name.endswith(".duf") for name in members) == 2
+    assert normal.archive.is_file()
+
+
+def test_full_skin_includes_base_details_and_only_offers_authored_options(trial):
+    presets, library, transfer, out = trial
+    src = presets / "PBR.duf"
+    base = read_dson(src)
+    surfaces = extract_surfaces(base)
+    for zone in ("Pupils", "Irises", "Sclera", "Mouth", "Teeth"):
+        surfaces[zone] = deepcopy(surfaces["Face"])
+    source = build_g9_material_preset(surfaces, {z: z for z in surfaces}, asset_id="/People/PBR.duf")
+    for row in source["scene"]["materials"]:
+        row["uv_set"] = base["scene"]["materials"][0]["uv_set"]
+    src.write_text(json.dumps(source))
+
+    atlas = transfer / "G8 Base Male.json"
+    data = json.loads(atlas.read_text())
+    eye = np.tile([1, 2, 3, 3], (4, 1)).astype(np.uint8)
+    mouth = np.tile([1, 1, 2, 2], (4, 1)).astype(np.uint8)
+    for key, ids in (("eye", eye), ("mouth", mouth)):
+        np.savez(transfer / f"{key}.npz", uv=np.zeros((4, 4, 2), np.uint16), source_id=ids)
+    data["parts"].update(Eyes={"file": "eye.npz", "slots": {"1": "Pupils", "2": "Irises", "3": "Sclera"}},
+                         Mouth={"file": "mouth.npz", "slots": {"1": "Mouth", "2": "Teeth"}},
+                         MouthCavity={"file": "tile.npz", "slots": {"1": "Mouth"}})
+    atlas.write_text(json.dumps(data))
+
+    variants = presets / "Variants"
+    variants.mkdir()
+
+    def variant(name, changes):
+        preset = build_g9_material_preset(changes, {z: z for z in changes}, asset_id="/People/" + name,
+                                          shader_url=None)
+        (variants / name).write_text(json.dumps(preset))
+
+    flat = SurfaceMaterial(channels={"diffuse": {"value": [.8, .6, .2], "image_file": None}},
+                           slots={"diffuse": "diffuse"})
+    variant("Gold Eyes.duf", dict.fromkeys(("Irises", "Pupils", "Sclera", "EyeSocket"), flat))
+    variant("Gold Tooth.duf", {"Teeth": flat})
+    variant("Blush.duf", {"Face": flat})
+    result = convert_character(src, library, transfer, out, character_name="Authored Choices",
+                               variants_folder=variants)
+    files = {Path(path).name: result.folder / "Content" / path for path in result.presets}
+    assert set(files) == {"01 Skin - PBRSkin.duf", "Gold Eyes.duf", "Gold Tooth.duf", "Blush.duf"}
+    full = read_dson(files["01 Skin - PBRSkin.duf"])
+    assert set(extract_surfaces(full, owner="Genesis9Eyes")) == {"Eye Left", "Eye Right"}
+    assert {"Mouth", "Teeth"} == extract_surfaces(full, owner="Genesis9Mouth").keys()
+    assert any(row["url"] == "Genesis9#materials/Mouth%20Cavity:?diffuse/image"
+               for row in full["scene"]["animations"])
+    eye_preset = read_dson(files["Gold Eyes.duf"])
+    eyes = extract_surfaces(eye_preset, owner="Genesis9Eyes")
+    assert all(s.channels["diffuse"]["value"] == [.8, .6, .2] for s in eyes.values())
+    assert sum(row["url"].endswith(":?diffuse/image") and row["keys"] == [[0, None]]
+               for row in eye_preset["scene"]["animations"]) == 2
+    assert extract_surfaces(read_dson(files["Gold Tooth.duf"]), owner="Genesis9Mouth").keys() == {"Teeth"}
+    blush = read_dson(files["Blush.duf"])
+    assert "materials" not in blush["scene"] and "Head" in extract_surfaces(blush)
+
+
+def test_cancelling_character_during_final_packaging_discards_staged_output(trial):
+    presets, library, transfer, out = trial
+    stop = Cancellation()
+
+    def progress(message):
+        if message == "Validating private content archive":
+            stop.request()
+
+    with pytest.raises(OperationCancelled):
+        convert_character(presets / "Iray.duf", library, transfer, out, character_name="Interrupted",
+                          skin_only=True, check_cancel=stop.check, progress=progress)
+    assert not list(out.iterdir())
+
+
+def test_character_cancel_keeps_navigation_locked_until_export_has_unwound(trial, monkeypatch, qapp):
+    presets, library, transfer, out = trial
+    for relative in (G9_GEOMETRY, G9_UV):
+        target = library / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}")
+    entered, release = Event(), Event()
+
+    def gated_convert(*args, progress, **kwargs):
+        def wait_on_head(message):
+            if message == "Converting Iray Uber: Head":
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Test did not release conversion")
+            progress(message)
+
+        return convert_character(*args, progress=wait_on_head, **kwargs)
+
+    monkeypatch.setattr("forge.ui.pages.character_conversion_page.BUNDLED_TRANSFERS", transfer)
+    monkeypatch.setattr("forge.material_converter.character.BUNDLED_TRANSFERS", transfer)
+    monkeypatch.setattr("forge.ui.pages.character_conversion_page.convert_character", gated_convert)
+    window = MainWindow(available_model_providers=(), settings_path=out / "settings.json")
+    page = window.character_conversion_page
+    page._libraries = lambda: (library,)
+    window.tabs.setCurrentWidget(page)
+    page.set_source(presets / "Iray.duf")
+    page.skin_only.setChecked(True)
+    page.output.setText(str(out))
+    try:
+        page.convert_button.click()
+        assert entered.wait(5)
+        assert not page.cancel_button.isHidden() and page.cancel_button.isEnabled()
+        assert not window.tabs.isTabEnabled(0)
+        page.cancel_button.click()
+        assert page.status.text() == "Cancelling export..."
+        assert not window.tabs.isTabEnabled(0)
+    finally:
+        release.set()
+        for _ in range(500):
+            qapp.processEvents()
+            if not page.is_running():
+                break
+            sleep(.01)
+    assert not page.is_running()
+    assert page.status.text() == "Export cancelled. No new files were published."
+    assert page.cancel_button.isHidden() and window.tabs.isTabEnabled(0)
+    assert page.convert_button.isEnabled() and not list(out.iterdir())
+    window.close()
+
+
 def test_character_tab_offers_override_for_missing_specific_bundle(trial, monkeypatch):
     presets, _, transfer, _ = trial
     monkeypatch.setattr("forge.ui.pages.character_conversion_page.BUNDLED_TRANSFERS", transfer)
@@ -527,7 +962,9 @@ def test_character_tab_accepts_dsx_drop_and_requires_a_choice(trial):
     assert drop.isAccepted()
     assert page.skin_choices.count() == 2 and not page.convert_button.isEnabled()
     page.skin_choices.setCurrentIndex(1)
-    assert page.convert_button.isEnabled() and page.route.text() == PBR
+    assert page.route.text() == PBR
+    assert not page.convert_button.isEnabled()
+    assert not page.setup_button.isHidden()
     window.close()
 
 
@@ -560,8 +997,10 @@ def test_export_choices_follow_source_shader(trial):
     page.close()
 
 
-@pytest.mark.parametrize(("with_bundle", "use_override"), ((False, False), (True, False), (True, True)))
-def test_character_tab_exports_on_worker_and_displays_review(trial, monkeypatch, with_bundle, use_override):
+@pytest.mark.parametrize(("with_bundle", "use_override", "skin_only"), (
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+))
+def test_character_tab_exports_on_worker_and_displays_review(trial, monkeypatch, with_bundle, use_override, skin_only):
     presets, library, transfer, out = trial
     for relative in (G9_GEOMETRY, G9_UV):
         asset = library / relative
@@ -589,6 +1028,12 @@ def test_character_tab_exports_on_worker_and_displays_review(trial, monkeypatch,
     if use_override:
         page.custom_transfer.setChecked(True)
     assert page.form.isRowVisible(page.transfer_row) == (not with_bundle or use_override)
+    page.skin_only.setChecked(skin_only)
+    assert not page.max_texture_quality.isChecked()
+    page.max_texture_quality.setChecked(use_override)
+    if skin_only:
+        assert page.convert_button.text() == "Export Skin"
+        assert not page.form.isRowVisible(page.variant_row)
     page.convert_button.click()
     loop = QEventLoop()
     page.thread.finished.connect(loop.quit)
@@ -600,6 +1045,8 @@ def test_character_tab_exports_on_worker_and_displays_review(trial, monkeypatch,
         pytest.fail(f"Character export did not finish: {page.status.text()}")
     assert page.open_button.isEnabled(), page.status.text()
     assert page.report_path.is_file()
-    assert Path(json.loads(page.report_path.read_text())["uv_transfer"]).parent == expected
-    assert "No variant folder selected" in page.review.toPlainText()
+    report = json.loads(page.report_path.read_text())
+    assert Path(report["uv_transfer"]).parent == expected
+    assert report["texture_encoding"] == ("png8-lossless" if use_override else "jpeg90-color-png8-data")
+    assert ("No variant folder selected" in page.review.toPlainText()) != skin_only
     page.close()

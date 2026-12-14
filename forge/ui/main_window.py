@@ -10,7 +10,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QSize, Qt, QThread, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -57,7 +58,7 @@ from forge.analyzer.review_contract import build_review_contract, contract_to_di
 from forge.analyzer.source import SourceScan, read_source_file, scan_source, source_snapshot
 from forge.analyzer.support import SupportParseError, parse_support_metadata
 from forge.character_conversion.daz_environment import (
-    custom_daz_profile, daz_profiles, merge_libraries, probe_daz_environment,
+    custom_daz_profile, daz_profiles, is_temporary_forge_profile, merge_libraries, probe_daz_environment,
 )
 from forge.character_conversion.prepare import (
     ANATOMY_JOIN_RECIPE, FEMALE_ANATOMY_JOIN_RECIPE, ATLAS_PROFILES, SIZES, PrepareCancelled, active_transfer,
@@ -79,9 +80,12 @@ from forge.ui.delegates import CONTENT_TYPE_OPTIONS, CompactLineEditDelegate, Se
 from forge.ui.pages.dim_packager_page import DimPackagerPage
 from forge.ui.pages.character_conversion_page import CharacterConversionPage
 from forge.ui.pages.pose_converter_page import PoseConverterPage
-from forge.ui.pages.product_page import ProductPage, dropped_product
+from forge.ui.pages.product_page import ProductPage, ProductWorker
+from forge.ui.setup_wizard import DazSetupWorker, SetupWizard
+from forge.ui.tool_help import open_tool_help
 from forge.ui.review_model import ReviewTableModel
 from forge.ui.theme import apply_native_frame, heading, set_status_tone, stylesheet
+from forge.ui.widgets.workflow import DIM_SOURCE, POSE_SOURCE, send_zips_to_dim
 
 
 class AnalysisWorker(QObject):
@@ -169,23 +173,6 @@ class AtlasPreparationResult:
     stopped: bool
 
 
-class DazSetupWorker(QObject):
-    finished = Signal(object, str)
-
-    def __init__(self, profile):
-        super().__init__()
-        self.profile = profile
-
-    @Slot()
-    def run(self):
-        try:
-            result = probe_daz_environment(self.profile)
-        except (OSError, ValueError, TypeError) as exc:
-            self.finished.emit(None, str(exc))
-        else:
-            self.finished.emit(result, "")
-
-
 class PrepareWorker(QObject):
     progress = Signal(str)
     finished = Signal(object)
@@ -223,6 +210,7 @@ class PrepareWorker(QObject):
 
 
 class SettingsPage(QWidget):
+    busy_changed = Signal(bool)
     prepared = Signal()
     daz_connected = Signal(object)
 
@@ -243,16 +231,13 @@ class SettingsPage(QWidget):
         self._prep_errors = {}
         self._setup_thread = self._setup_worker = None
         self._connection = settings.daz_connection
+        self._settings = settings
+        self._reported_busy = False
+        self.setup_wizard_completed = settings.setup_wizard_completed
+        self.suppress_wizard = QCheckBox("Don't show the setup wizard at startup")
+        self.suppress_wizard.setChecked(settings.suppress_setup_wizard)
+        self.run_wizard_button = QPushButton("Run Setup Wizard")
 
-        self.default_daz_library_edit = QLineEdit(settings.default_daz_library)
-        self.default_daz_library_edit.setPlaceholderText("Optional clean DAZ test library")
-        test_library_tip = (
-            "Optional clean DAZ content library for test installs, not your main content library. "
-            "Forge does not use this setting in the current build."
-        )
-        self.default_daz_library_edit.setToolTip(test_library_tip)
-        self.test_library_label = QLabel("Test library")
-        self.test_library_label.setToolTip(test_library_tip)
         self.content_libraries_list = QListWidget()
         self.content_libraries_list.addItems(settings.content_libraries)
         self.content_libraries_list.setMinimumHeight(88)
@@ -273,6 +258,8 @@ class SettingsPage(QWidget):
         self.daz_profile.setMinimumContentsLength(20)
         profiles = list(daz_profiles())
         saved_profile = self._connection.profile if self._connection else None
+        if saved_profile and is_temporary_forge_profile(saved_profile.settings_source):
+            saved_profile = None
         self._custom_daz_executable = saved_profile.executable if saved_profile and saved_profile.custom else ""
         if saved_profile and not saved_profile.custom and saved_profile not in profiles:
             profiles.append(saved_profile)
@@ -390,7 +377,6 @@ class SettingsPage(QWidget):
         self._show_prepared_status()
         self.dim_downloads_folder_edit = QLineEdit(settings.dim_downloads_folder)
         self.default_output_folder_edit = QLineEdit(settings.default_output_folder)
-        self.default_staging_folder_edit = QLineEdit(settings.default_staging_folder)
         self.default_store_combo = QComboBox()
         self.default_store_combo.setEditable(True)
         self.default_store_combo.addItems([store.display_name for store in stores])
@@ -399,8 +385,6 @@ class SettingsPage(QWidget):
         self.next_product_number_edit = QLineEdit(str(settings.next_product_number))
         self.lm_studio_base_url_edit = QLineEdit(settings.lm_studio_base_url)
         self.ollama_base_url_edit = QLineEdit(settings.ollama_base_url)
-        self.preserve_staging_checkbox = QCheckBox("Keep staging folders after package builds")
-        self.preserve_staging_checkbox.setChecked(settings.preserve_staging)
 
         self.default_store_combo.currentTextChanged.connect(self._default_store_changed)
 
@@ -416,7 +400,11 @@ class SettingsPage(QWidget):
         scroll.setWidget(body)
         layout.addWidget(scroll)
         content.addWidget(heading("Settings"))
-        content.addWidget(heading("DAZ Studio", section=True))
+        setup_row = QHBoxLayout()
+        setup_row.addWidget(heading("Setup & libraries", section=True), 1)
+        setup_row.addWidget(self.run_wizard_button)
+        content.addLayout(setup_row)
+        content.addWidget(self.suppress_wizard)
         connection_row = QHBoxLayout()
         connection_row.addWidget(self.daz_profile, 1)
         connection_row.addWidget(self.check_setup_button)
@@ -434,7 +422,10 @@ class SettingsPage(QWidget):
         prep_heading.addWidget(heading("Genesis 9 atlas preparation", section=True))
         prep_heading.addStretch(1)
         prep_heading.addWidget(self.check_prep_button)
-        content.addLayout(prep_heading)
+        self.preparation_section = QWidget()
+        prep_layout = QVBoxLayout(self.preparation_section)
+        prep_layout.setContentsMargins(0, 0, 0, 0)
+        prep_layout.addLayout(prep_heading)
         prepare = QHBoxLayout()
         prepare.addWidget(self.prepare_profile)
         prepare.addWidget(self.prepare_size)
@@ -442,19 +433,23 @@ class SettingsPage(QWidget):
         prepare.addWidget(self.stop_prepare_button)
         self.prepare_status.setProperty("forgeRole", "muted")
         prepare.addStretch()
-        content.addLayout(prepare)
+        prep_layout.addLayout(prepare)
         readiness = QHBoxLayout()
-        readiness.addWidget(self.atlas_status)
+        readiness.addWidget(self.atlas_status, 1)
         readiness.addWidget(self.atlas_info_button)
-        readiness.addStretch()
-        content.addLayout(readiness)
-        content.addWidget(self.prepare_status)
+        prep_layout.addLayout(readiness)
+        prep_layout.addWidget(self.prepare_status)
+        content.addWidget(self.preparation_section)
+        self.scroll = scroll
         content.addSpacing(4)
         content.addWidget(heading("Exports", section=True))
         form = QFormLayout()
         form.setHorizontalSpacing(12)
-        form.addRow("Default output", self._path_row(self.default_output_folder_edit, "Select Default Output Folder"))
+        form.addRow("Export folder", self._path_row(self.default_output_folder_edit, "Select Default Export Folder"))
         self._set_field_help(form, self.default_output_folder_edit, "Default destination for new Forge exports.")
+        form.addRow("DIM downloads", self._path_row(self.dim_downloads_folder_edit, "Select DIM Downloads Folder"))
+        self._set_field_help(form, self.dim_downloads_folder_edit,
+                             "Use DIM's existing Downloads folder. Forge only uses it for Send ZIP to DIM.")
         content.addLayout(form)
         advanced_button = self.advanced_button = QToolButton()
         advanced_button.setText("Advanced settings")
@@ -480,20 +475,6 @@ class SettingsPage(QWidget):
         advanced.addRow(manual_heading)
         advanced.addRow(self._content_libraries_row())
         advanced.addRow(heading("Packaging", section=True))
-        test_row = self._path_row(self.default_daz_library_edit, "Select Test Library")
-        test_row.setEnabled(False)
-        advanced.addRow(self.test_library_label, test_row)
-        self._set_field_help(advanced, self.default_daz_library_edit, test_library_tip)
-        advanced.addRow("DIM downloads", self._path_row(self.dim_downloads_folder_edit, "Select DIM Downloads Folder"))
-        self._set_field_help(advanced, self.dim_downloads_folder_edit, "Folder where DAZ Install Manager downloads ZIPs.")
-        staging_row = self._path_row(self.default_staging_folder_edit, "Select Staging Folder")
-        staging_row.setEnabled(False)
-        advanced.addRow("Staging folder", staging_row)
-        self._set_field_help(advanced, self.default_staging_folder_edit,
-                             "Reserved for temporary package files. This build uses its own temporary folders.")
-        self.preserve_staging_checkbox.setEnabled(False)
-        self.preserve_staging_checkbox.setToolTip("Not used in this build. Forge cleans up its temporary folders.")
-        advanced.addRow("", self.preserve_staging_checkbox)
         advanced.addRow("Default store", self.default_store_combo)
         self._set_field_help(advanced, self.default_store_combo, "Store used when a new package has no original store.")
         advanced.addRow("DIM prefix", self.default_store_prefix_edit)
@@ -523,7 +504,8 @@ class SettingsPage(QWidget):
     def to_settings(self) -> AppSettings:
         store_name = self.default_store_combo.currentText().strip()
         matching_store = self._matching_store(store_name)
-        return AppSettings(
+        return replace(
+            self._settings,
             default_store=StoreSettings(
                 display_name=store_name,
                 store_id=matching_store.store_id if matching_store is not None else store_name,
@@ -533,18 +515,33 @@ class SettingsPage(QWidget):
             lm_studio_base_url=self.lm_studio_base_url_edit.text().strip(),
             ollama_base_url=self.ollama_base_url_edit.text().strip(),
             default_output_folder=self.default_output_folder_edit.text().strip(),
-            default_staging_folder=self.default_staging_folder_edit.text().strip(),
-            default_daz_library=self.default_daz_library_edit.text().strip(),
             dim_downloads_folder=self.dim_downloads_folder_edit.text().strip(),
-            preserve_staging=self.preserve_staging_checkbox.isChecked(),
             content_libraries=self._content_library_paths(),
             daz_connection=self._active_daz_connection(),
             prepared_uv_size=self.prepare_size.currentData(),
+            setup_wizard_completed=self.setup_wizard_completed,
+            suppress_setup_wizard=self.suppress_wizard.isChecked(),
         )
 
     def _content_library_paths(self) -> tuple[str, ...]:
         return tuple(self.content_libraries_list.item(index).text()
                      for index in range(self.content_libraries_list.count()))
+
+    def apply_connection(self, connection) -> None:
+        self._connection = connection
+        if connection is None:
+            self.daz_profile.setCurrentIndex(self.daz_profile.count() - 1)
+        elif connection.profile.custom:
+            self._custom_daz_executable = connection.profile.executable
+            self.daz_profile.setCurrentIndex(self._custom_daz_index)
+        else:
+            index = self.daz_profile.findData(connection.profile)
+            if index < 0:
+                index = self._custom_daz_index
+                self.daz_profile.insertItem(index, connection.profile.label, connection.profile)
+                self._custom_daz_index += 1
+            self.daz_profile.setCurrentIndex(index)
+        self._daz_selection_changed()
 
     def _active_daz_connection(self):
         return self._connection if self._using_custom_daz() or self.daz_profile.currentData() is not None else None
@@ -627,7 +624,7 @@ class SettingsPage(QWidget):
         else:
             self._format_setup_report("Checking DAZ Studio...")
             self._setup_thread = thread = QThread(self)
-            self._setup_worker = worker = DazSetupWorker(profile)
+            self._setup_worker = worker = DazSetupWorker(profile, probe_daz_environment)
             worker.moveToThread(thread)
             thread.started.connect(worker.run)
             worker.finished.connect(self._setup_finished)
@@ -824,9 +821,12 @@ class SettingsPage(QWidget):
         enabled = not self._blocked and not running
         for control in (self.prepare_profile, self.prepare_size, self.prepare_button,
                         self.daz_profile, self.daz_executable, self.daz_executable_browse, self.check_setup_button,
-                        self.save_button, self.revert_button):
+                        self.save_button, self.revert_button, self.run_wizard_button):
             control.setEnabled(enabled)
         self.stop_prepare_button.setVisible(self._thread is not None)
+        if running != self._reported_busy:
+            self._reported_busy = running
+            self.busy_changed.emit(running)
 
     def start_prepare(self) -> None:
         if self.is_running() or self._blocked:
@@ -978,6 +978,9 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self._analyzing = False
+        self._package_thread = self._package_worker = None
+        self._package_success = self._package_failure = None
+        self._dim_zips = self._pose_zips = ()
         self._active_analysis_source = ""
         self.analysis_thread: QThread | None = None
         self.analysis_worker: AnalysisWorker | None = None
@@ -1004,8 +1007,6 @@ class MainWindow(QMainWindow):
 
         self.source_edit = QLineEdit()
         self.source_edit.setPlaceholderText("Select a product folder, ZIP or Runtime/Support DSX")
-        self.browse_button = QPushButton("Browse Folder")
-        self.browse_file_button = QPushButton("Browse File")
         self.analyze_button = QPushButton("Analyze")
         self.gather_button = QPushButton("Gather")
         self.gather_button.setVisible(False)
@@ -1036,11 +1037,12 @@ class MainWindow(QMainWindow):
         self.provider_combo.setCurrentText(self._default_provider_label())
         self.model_name_edit = QLineEdit(self._default_model_name(self.provider_combo.currentText()))
         self.model_name_edit.setPlaceholderText("Model")
-        self.model_name_edit.setMinimumWidth(220)
+        self.model_name_edit.setMinimumWidth(100)
         self.ask_model_button = QPushButton("Ask Model")
         self.build_package_button = QPushButton("Build Package")
         self.build_package_button.setObjectName("primaryBuildPackageButton")
-        self.go_to_output_folder_button = QPushButton("Go to Output Folder")
+        self.go_to_output_folder_button = QPushButton("Open Export Folder")
+        self.dim_send_button = QPushButton("Send ZIP to DIM")
         self.use_support_button = QPushButton("Use Support")
         self.mark_row_reviewed_button = QPushButton("Mark Row Reviewed")
         self.mark_issue_reviewed_button = QPushButton("Mark Issue Reviewed")
@@ -1049,11 +1051,10 @@ class MainWindow(QMainWindow):
         self.pose_source_edit = QLineEdit()
         self.pose_source_edit.setAcceptDrops(False)
         self.pose_source_edit.setPlaceholderText("Select a Genesis 8 or Genesis 9 pose product zip, folder or DSX")
-        self.pose_browse_source_button = QPushButton("Browse")
         self.pose_output_edit = QLineEdit()
         self.pose_output_edit.setPlaceholderText("Output folder")
-        self.pose_browse_output_button = QPushButton("Output")
-        self.pose_open_output_button = QPushButton("Go to Output Folder")
+        self.pose_open_output_button = QPushButton("Open Export Folder")
+        self.pose_send_button = QPushButton("Send ZIP to DIM")
         self.pose_product_name_edit = QLineEdit()
         self.pose_product_name_edit.setPlaceholderText("Converted product name")
         self.pose_store_combo = QComboBox()
@@ -1075,7 +1076,7 @@ class MainWindow(QMainWindow):
         self.pose_generate_guid_button = QPushButton("Generate")
         self.pose_artists_edit = QLineEdit()
         self.pose_artists_edit.setPlaceholderText("Artists")
-        self.pose_convert_button = QPushButton("Build Converted DIM Package")
+        self.pose_convert_button = QPushButton("Convert Poses")
         self.pose_convert_button.setObjectName("primaryPoseConvertButton")
         self.pose_status_text = QTextEdit()
         self.pose_status_text.setAcceptDrops(False)
@@ -1107,12 +1108,19 @@ class MainWindow(QMainWindow):
         self._build_layout(product_workflow)
         self._connect_signals()
         self._refresh_gather_controls()
+        self._refresh_shared_controls()
+        self._refresh_package_actions()
         self._update_model_controls()
-        self.statusBar().showMessage("Ready")
+        self.statusBar()
         self._apply_style()
 
     def set_source_path(self, path: Path) -> None:
         self.source_edit.setText(str(path))
+
+    def _select_dim_source(self, path: Path) -> None:
+        self.set_source_path(path)
+        if path.suffix.casefold() != ".dsx" or path.is_dir():
+            self.analyze_current_source()
 
     def _analysis_library_roots(self) -> tuple[Path, ...]:
         return tuple(Path(root).expanduser() for root in self.app_settings.effective_libraries)
@@ -1123,6 +1131,8 @@ class MainWindow(QMainWindow):
             had_review = bool(self.current_contract.get("source_snapshot"))
             self._selected_review_source = normalized_source
             self._clear_dim_review()
+            source = Path(self.source_edit.text().strip()).resolve() if normalized_source else None
+            self.dim_packager_page.destination.set_source(source)
             if had_review:
                 self.statusBar().showMessage("Source changed. Review the new source before building.")
         self._refresh_gather_controls()
@@ -1135,22 +1145,31 @@ class MainWindow(QMainWindow):
         self.table_model.set_contract(self.current_contract)
         self.summary_label.setText("No source analyzed")
         self.issue_list.clear()
+        self.issue_list.hide()
+        self.dim_packager_page.show_review(False)
+        self._dim_zips = ()
+        self._refresh_package_actions()
         self.show_row_details(-1)
         self._refresh_gather_controls()
 
     def _refresh_gather_controls(self) -> None:
         source_text = self.source_edit.text().strip()
-        is_dsx = Path(source_text).suffix.lower() == ".dsx"
+        valid = bool(source_text and DIM_SOURCE.accepts(Path(source_text)))
+        is_dsx = valid and not Path(source_text).is_dir() and Path(source_text).suffix.lower() == ".dsx"
         self.gather_button.setVisible(is_dsx)
-        self.analyze_button.setVisible(not is_dsx)
+        self.analyze_button.setVisible(valid and not is_dsx)
+        if valid and self.summary_label.text() in ("", "No source analyzed"):
+            self.summary_label.setText("Ready to gather installed files." if is_dsx else "Ready to analyze.")
+        elif not source_text:
+            self.summary_label.clear()
         is_current = (
             bool(self.current_contract.get("source_snapshot"))
             and self.current_contract.get("source_selection") == self._selected_review_source
         )
-        self.build_package_button.setEnabled(not self._analyzing and not self.product_page.is_running() and is_current)
+        self.build_package_button.setEnabled(not self._shared_busy() and is_current)
 
     def gather_current_source(self) -> None:
-        if self._analyzing:
+        if self._shared_busy():
             return
         source = Path(self.source_edit.text().strip())
         if source.suffix.lower() != ".dsx":
@@ -1170,7 +1189,7 @@ class MainWindow(QMainWindow):
         self.dim_packager_page.inspector_tabs.setTabEnabled(index, bool(entries))
 
     def analyze_current_source(self) -> None:
-        if self._analyzing:
+        if self._shared_busy():
             return
         source_text = self.source_edit.text().strip()
         if not source_text:
@@ -1189,6 +1208,7 @@ class MainWindow(QMainWindow):
 
     def set_contract(self, contract: dict[str, Any]) -> None:
         self.current_contract = contract
+        self.dim_packager_page.show_review(True)
         self._ensure_product_metadata()
         self._populate_product_fields()
         self._populate_gather_files()
@@ -1254,42 +1274,27 @@ class MainWindow(QMainWindow):
             self._set_issue_lines(self._issue_lines())
 
     def dragEnterEvent(self, event) -> None:
-        if self.tabs.currentWidget() is self.product_page:
-            if not self.product_page.is_running() and dropped_product(event) is not None:
-                event.acceptProposedAction()
-            return
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+        picker = self._current_source_picker()
+        if picker is None:
+            event.ignore()
+        else:
+            picker.dragEnterEvent(event)
 
     def dropEvent(self, event) -> None:
-        if self.tabs.currentWidget() is self.product_page:
-            self.product_page.dropEvent(event)
-            return
-        urls = event.mimeData().urls()
-        if not urls:
-            return
-        local_path = urls[0].toLocalFile()
-        if local_path:
-            path = Path(local_path)
-            if self.tabs.currentWidget() is self.character_conversion_page:
-                if path.suffix.casefold() in {".duf", ".dsx"}:
-                    self.character_conversion_page.set_source(path)
-                    event.acceptProposedAction()
-                return
-            if self._analyzing:
-                return
-            if self.tabs.currentWidget() is self.pose_converter_page:
-                self.set_pose_source_path(Path(local_path))
-            else:
-                self.set_source_path(Path(local_path))
-                if Path(local_path).suffix.lower() != ".dsx":
-                    self.analyze_current_source()
-            event.acceptProposedAction()
+        picker = self._current_source_picker()
+        if picker is None:
+            event.ignore()
+        else:
+            picker.dropEvent(event)
+
+    def _current_source_picker(self):
+        return (self.tabs.currentWidget().source_picker if self.shell.currentWidget() is self.tabs else None)
 
     def _build_layout(self, product_workflow) -> None:
         self.tabs = QTabWidget()
-        self.tabs.setIconSize(QSize(18, 18))
-        self.setCentralWidget(self.tabs)
+        self.shell = QStackedWidget()
+        self.shell.addWidget(self.tabs)
+        self.setCentralWidget(self.shell)
 
         self.product_page = ProductPage(
             settings=lambda: self.app_settings,
@@ -1297,29 +1302,75 @@ class MainWindow(QMainWindow):
             token_registry_path=self.token_registry_path,
             path_opener=self.output_folder_opener,
             workflow=product_workflow,
+            open_setup=self._open_conversion_setup,
         )
-        self.tabs.addTab(self.product_page, "Product")
+        self.tabs.addTab(self.product_page, "Full Product")
         self.dim_packager_page = DimPackagerPage(self)
+        self.browse_button = self.dim_packager_page.source_picker.browse
         self.detail_layout = self.dim_packager_page.detail_layout
         self.package_action_bar = self.dim_packager_page.package_action_bar
         self.tabs.addTab(self.dim_packager_page, "DIM Packager")
         self.pose_converter_page = PoseConverterPage(self)
         self.tabs.addTab(self.pose_converter_page, "Pose Converters")
         self.character_conversion_page = CharacterConversionPage(
-            output=self.app_settings.default_output_folder, libraries=self._analysis_library_roots,
-            prepared_transfer=self._prepared_transfer,
+            settings=lambda: self.app_settings, libraries=self._analysis_library_roots,
+            prepared_transfer=self._prepared_transfer, open_setup=self._open_conversion_setup,
         )
-        self.tabs.addTab(self.character_conversion_page, "Character Conversion")
-        self._add_settings_tab()
+        self.tabs.addTab(self.character_conversion_page, "Character")
+        toolbar = QWidget()
+        actions = QHBoxLayout(toolbar)
+        actions.setContentsMargins(0, 0, 12, 0)
+        actions.setSpacing(3)
+        self.help_button = self._utility_button("Help", _help_icon(), self.open_help)
+        self.settings_button = self._utility_button("Settings", _settings_icon(), self.open_settings)
+        actions.addWidget(self.help_button)
+        actions.addWidget(self.settings_button)
+        self.tabs.setCornerWidget(toolbar, Qt.Corner.TopRightCorner)
+        self.settings_screen = QWidget()
+        self.settings_layout = QVBoxLayout(self.settings_screen)
+        self.settings_layout.setContentsMargins(0, 0, 0, 0)
+        self.settings_layout.setSpacing(0)
+        settings_header = QHBoxLayout()
+        settings_header.setContentsMargins(20, 6, 12, 6)
+        self.back_button = self._utility_button("Back to tools", _back_icon(), self.close_settings)
+        settings_header.addWidget(self.back_button)
+        settings_header.addStretch(1)
+        settings_header.addWidget(self._utility_button("Help", _help_icon(), self.open_help))
+        self.settings_layout.addLayout(settings_header)
+        self.settings_page = self.create_settings_page()
+        self.settings_layout.addWidget(self.settings_page, 1)
+        self.shell.addWidget(self.settings_screen)
+        self._return_focus = None
+        self.setup_wizard = None
+        QShortcut(QKeySequence("F1"), self, activated=self.open_help)
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=self._toggle_settings)
         self.tabs.currentChanged.connect(lambda _: self.statusBar().clearMessage())
 
+    @staticmethod
+    def _utility_button(label, icon, action) -> QToolButton:
+        button = QToolButton()
+        button.setIcon(icon)
+        button.setIconSize(QSize(18, 18))
+        button.setFixedSize(34, 34)
+        button.setText(label)
+        button.setAccessibleName(label)
+        button.setToolTip(label)
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.clicked.connect(action)
+        return button
+
     def closeEvent(self, event) -> None:
+        if self.setup_wizard is not None:
+            self.setup_wizard.reject()
+            if self.setup_wizard is not None:
+                event.ignore()
+                return
         if self.settings_page.is_running():
             self.open_settings()
             self.settings_page.prepare_status.setText("Wait for the DAZ setup check or atlas preparation to finish.")
             event.ignore()
             return
-        if self._analyzing or self.product_page.is_running() or self.character_conversion_page.is_running():
+        if self._shared_busy():
             self.statusBar().showMessage("Wait for the current operation to finish before closing.")
             event.ignore()
             return
@@ -1330,8 +1381,6 @@ class MainWindow(QMainWindow):
         apply_native_frame(self)
 
     def _connect_signals(self) -> None:
-        self.browse_button.clicked.connect(self._browse_source)
-        self.browse_file_button.clicked.connect(self._browse_source_file)
         self.gather_button.clicked.connect(self.gather_current_source)
         self.source_edit.textChanged.connect(self._review_source_changed)
         self.analyze_button.clicked.connect(self.analyze_current_source)
@@ -1357,42 +1406,30 @@ class MainWindow(QMainWindow):
         self.use_support_button.clicked.connect(self.apply_support_to_selected_row)
         self.mark_row_reviewed_button.clicked.connect(self.mark_selected_row_reviewed)
         self.mark_issue_reviewed_button.clicked.connect(self.mark_selected_issue_reviewed)
-        self.pose_browse_source_button.clicked.connect(self._browse_pose_source)
-        self.pose_browse_output_button.clicked.connect(self._browse_pose_output)
         self.pose_open_output_button.clicked.connect(self.open_pose_output_folder)
-        self.pose_convert_button.clicked.connect(self.build_pose_converter_package)
+        self.pose_convert_button.clicked.connect(lambda: self.build_pose_converter_package(background=True))
+        self.pose_send_button.clicked.connect(lambda: self._send_package_to_dim(self._pose_zips))
+        self.dim_send_button.clicked.connect(lambda: self._send_package_to_dim(self._dim_zips))
         self.pose_source_edit.editingFinished.connect(self._pose_source_entered)
+        self.pose_source_edit.textChanged.connect(self._refresh_shared_controls)
         self.pose_preset_combo.currentTextChanged.connect(self._pose_preset_changed)
         self.pose_store_combo.currentTextChanged.connect(self._pose_store_changed)
         self.pose_generate_guid_button.clicked.connect(self.generate_pose_guid)
         self.product_page.busy_changed.connect(self._refresh_shared_controls)
+        self.character_conversion_page.busy_changed.connect(self._refresh_shared_controls)
         self.table_view.selectionModel().currentRowChanged.connect(
             lambda current, previous: self.show_row_details(current.row())
         )
 
-    def _browse_source(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select Product Folder")
-        if folder:
-            self.set_source_path(Path(folder))
-            self.analyze_current_source()
-
-    def _browse_source_file(self) -> None:
-        file_name, _ = QFileDialog.getOpenFileName(
-            self, "Select Product ZIP or DSX", "",
-            "DAZ Product (*.dsx *.zip);;DSX Metadata (*.dsx);;ZIP Archive (*.zip)",
-        )
-        if file_name:
-            self.set_source_path(Path(file_name))
-            if not file_name.lower().endswith(".dsx"):
-                self.analyze_current_source()
-
     def create_settings_page(self) -> SettingsPage:
-        page = SettingsPage(self.app_settings, self.store_catalog, self.settings_path, self.tabs)
+        page = SettingsPage(self.app_settings, self.store_catalog, self.settings_path, self.settings_screen)
         page.save_button.clicked.connect(lambda: self.save_settings_from_page(page))
         page.revert_button.clicked.connect(self._revert_settings_page)
         page.prepare_button.clicked.connect(lambda: self._start_preparation(page))
         page.prepared.connect(self._refresh_prepared_atlas)
         page.daz_connected.connect(self._save_daz_connection)
+        page.run_wizard_button.clicked.connect(self.open_setup_wizard)
+        page.busy_changed.connect(self._refresh_shared_controls)
         return page
 
     @Slot(object)
@@ -1407,25 +1444,100 @@ class MainWindow(QMainWindow):
         self.app_settings = updated
         self._apply_settings_defaults_to_controls(previous)
 
-    def _add_settings_tab(self) -> None:
-        self.settings_page = self.create_settings_page()
-        icon = _settings_icon()
-        index = self.tabs.addTab(self.settings_page, icon, "Settings" if icon.isNull() else "")
-        self.tabs.setTabToolTip(index, "Settings")
-        self.tabs.tabBar().setAccessibleTabName(index, "Settings")
-
     def open_settings(self) -> None:
-        self.tabs.setCurrentWidget(self.settings_page)
+        if self._shared_busy() and not self.settings_page.is_running():
+            return
+        if self.shell.currentWidget() is self.tabs:
+            self._return_focus = self.focusWidget()
+            self.shell.setCurrentWidget(self.settings_screen)
+            self.back_button.setFocus()
+
+    def close_settings(self) -> None:
+        if self._shared_busy():
+            return
+        self.shell.setCurrentWidget(self.tabs)
+        widget = self._return_focus
+        if widget is not None and widget.isVisible() and widget.isEnabled():
+            widget.setFocus()
+        else:
+            self.settings_button.setFocus()
+        self._return_focus = None
+
+    def _toggle_settings(self) -> None:
+        if self.shell.currentWidget() is self.settings_screen:
+            self.close_settings()
+        elif self.settings_button.isEnabled():
+            self.open_settings()
+
+    def _open_conversion_setup(self, profile: str = "", *, show_preparation: bool = False) -> None:
+        if self._shared_busy():
+            return
+        self.open_settings()
+        page = self.settings_page
+        if profile and page.prepare_profile.findData(profile) >= 0:
+            page.prepare_profile.setCurrentIndex(page.prepare_profile.findData(profile))
+            show_preparation = True
+        if show_preparation:
+            page.scroll.ensureWidgetVisible(page.preparation_section)
+            page.prepare_button.setFocus()
+        else:
+            page.scroll.verticalScrollBar().setValue(0)
+            page.check_setup_button.setFocus()
+
+    def open_help(self) -> None:
+        topic = -1 if self.shell.currentWidget() is self.settings_screen else self.tabs.currentIndex()
+        open_tool_help(self, topic)
+
+    def offer_setup_wizard(self) -> None:
+        settings = self.app_settings
+        if not (settings.setup_wizard_completed or settings.suppress_setup_wizard):
+            self.open_setup_wizard()
+
+    def open_setup_wizard(self) -> None:
+        if self.setup_wizard is None and not self._shared_busy() and not self.settings_page.is_running():
+            self.setup_wizard = SetupWizard(self.app_settings, self._save_wizard, self)
+            self.setup_wizard.finished.connect(self._wizard_finished)
+            self.setup_wizard.open()
+            apply_native_frame(self.setup_wizard)
+
+    def _save_wizard(self, updated: AppSettings) -> None:
+        previous = self.app_settings
+        save_settings(self.settings_path, updated)
+        self.app_settings = updated
+        page = self.settings_page
+        if updated.default_output_folder != previous.default_output_folder:
+            page.default_output_folder_edit.setText(updated.default_output_folder)
+        if updated.dim_downloads_folder != previous.dim_downloads_folder:
+            page.dim_downloads_folder_edit.setText(updated.dim_downloads_folder)
+        if updated.content_libraries != previous.content_libraries:
+            page.content_libraries_list.clear()
+            page.content_libraries_list.addItems(updated.content_libraries)
+        page.suppress_wizard.setChecked(updated.suppress_setup_wizard)
+        page.setup_wizard_completed = updated.setup_wizard_completed
+        if updated.daz_connection != previous.daz_connection:
+            page.apply_connection(updated.daz_connection)
+        self._apply_settings_defaults_to_controls(previous)
+
+    def _wizard_finished(self) -> None:
+        open_preparation = self.setup_wizard.open_preparation
+        self.setup_wizard.deleteLater()
+        self.setup_wizard = None
+        if open_preparation:
+            self._open_conversion_setup(show_preparation=True)
+        elif self.shell.currentWidget() is self.settings_screen:
+            self.settings_page.run_wizard_button.setFocus()
+        else:
+            self.product_page.browse_button.setFocus()
 
     def _revert_settings_page(self) -> None:
         page = self.settings_page
         if page.is_running():
             return
-        index = self.tabs.indexOf(page)
-        self.tabs.removeTab(index)
+        self.settings_layout.removeWidget(page)
         page.deleteLater()
-        self._add_settings_tab()
-        self.open_settings()
+        self.settings_page = self.create_settings_page()
+        self.settings_layout.addWidget(self.settings_page, 1)
+        self.settings_page.save_button.setFocus()
 
     def _prepared_transfer(self) -> tuple[Path, ...]:
         return prepared_transfers(self.settings_path, self.app_settings.prepared_uv_size)
@@ -1441,7 +1553,7 @@ class MainWindow(QMainWindow):
             page.start_prepare()
 
     def save_settings_from_page(self, page: SettingsPage) -> bool:
-        if self._analyzing or self.product_page.is_running() or self.character_conversion_page.is_running():
+        if self._shared_busy():
             page.save_status.setText("Wait for the current operation to finish before saving settings.")
             return False
         try:
@@ -1458,15 +1570,10 @@ class MainWindow(QMainWindow):
 
     def _apply_settings_defaults_to_controls(self, previous_settings: AppSettings) -> None:
         self.product_page.settings_changed(previous_settings)
-        character = self.character_conversion_page
-        if character.output.text().strip() in ("", previous_settings.default_output_folder):
-            character.output.setText(self.app_settings.default_output_folder)
-        character.refresh_transfer()
-        pose_source = self.pose_source_edit.text().strip()
-        if pose_source and self.pose_output_edit.text().strip() in (
-            "", str(self._package_output_folder(Path(pose_source), settings=previous_settings)),
-        ):
-            self.pose_output_edit.setText(str(self._package_output_folder(Path(pose_source))))
+        self.character_conversion_page.refresh_transfer()
+        self.pose_converter_page.destination.refresh()
+        self.dim_packager_page.destination.refresh()
+        self._refresh_package_actions()
         if (
             previous_settings.effective_libraries != self.app_settings.effective_libraries
             and Path(self.source_edit.text().strip()).suffix.casefold() == ".dsx"
@@ -1488,13 +1595,17 @@ class MainWindow(QMainWindow):
     def set_pose_source_path(self, path: Path) -> None:
         source = Path(path)
         self.pose_source_edit.setText(str(source))
-        if not self.pose_output_edit.text().strip():
-            self.pose_output_edit.setText(str(self._package_output_folder(source)))
         resolved_source = source.resolve()
+        self.pose_converter_page.destination.set_source(resolved_source)
+        if self._pose_name_source != resolved_source:
+            self._pose_zips = ()
+            self._set_pose_status("")
         if self._pose_name_source != resolved_source or not self.pose_product_name_edit.text().strip():
             self._pose_name_source = resolved_source
             self._suggest_pose_name(source)
         self._refresh_pose_token_assignment()
+        self._refresh_shared_controls()
+        self._refresh_package_actions()
 
     def _pose_preset_changed(self, _preset_label: str) -> None:
         source_text = self.pose_source_edit.text().strip()
@@ -1513,23 +1624,8 @@ class MainWindow(QMainWindow):
         if source_text:
             self.set_pose_source_path(Path(source_text))
 
-    def _browse_pose_source(self) -> None:
-        file_name, _selected_filter = QFileDialog.getOpenFileName(
-            self,
-            "Select Pose Product",
-            "",
-            "Pose Products (*.zip *.dsx);;DIM Zip (*.zip);;Product DSX (*.dsx);;All Files (*.*)",
-        )
-        if file_name:
-            self.set_pose_source_path(Path(file_name))
-
-    def _browse_pose_output(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select Pose Converter Output Folder")
-        if folder:
-            self.pose_output_edit.setText(folder)
-
-    def build_pose_converter_package(self) -> None:
-        if self._analyzing or self.product_page.is_running():
+    def build_pose_converter_package(self, *, background: bool = False) -> None:
+        if self._shared_busy():
             return
         source_text = self.pose_source_edit.text().strip()
         if not source_text:
@@ -1538,8 +1634,7 @@ class MainWindow(QMainWindow):
         source = Path(source_text)
         if source.resolve() != self._pose_name_source:
             self.set_pose_source_path(source)
-        output = Path(self.pose_output_edit.text().strip()) if self.pose_output_edit.text().strip() else self._package_output_folder(source)
-        self.pose_output_edit.setText(str(output))
+        output = self.pose_converter_page.destination.path()
         self._refresh_pose_token_assignment()
         try:
             collisions = self._pose_token_collisions(source)
@@ -1552,25 +1647,42 @@ class MainWindow(QMainWindow):
         try:
             self.generate_pose_guid()
             self._save_pose_store_to_catalog()
-            self._set_pose_status("Converting pose product...")
-            options = {}
-            if (self.pose_package_builder is build_converted_pose_dim_package
-                    and source.suffix.casefold() == ".dsx"):
-                options["source_scan"] = scan_source(source, extra_libraries=self._analysis_library_roots())
-            result = self.pose_package_builder(
-                source,
-                output,
-                metadata=self._pose_package_metadata(),
-                preset=self._selected_pose_preset(),
-                **options,
-            )
         except Exception as exc:
-            self._set_pose_status(f"Pose conversion failed: {exc}")
-            self._analysis_progress(f"Pose conversion failed: {exc}")
+            self._pose_failed(str(exc))
             return
+        self._pose_zips = ()
+        self._refresh_package_actions()
+        self._set_pose_status("Converting pose product...")
+        metadata, preset = self._pose_package_metadata(), self._selected_pose_preset()
+        libraries = self._analysis_library_roots()
+
+        def build(*_):
+            options = {}
+            if self.pose_package_builder is build_converted_pose_dim_package and source.suffix.casefold() == ".dsx":
+                options["source_scan"] = scan_source(source, extra_libraries=libraries)
+            return self.pose_package_builder(source, output, metadata=metadata, preset=preset, **options)
+
+        if background:
+            self._start_package_worker(build, lambda result: self._pose_finished(result, source), self._pose_failed)
+        else:
+            try:
+                result = build()
+            except Exception as exc:
+                self._pose_failed(str(exc))
+            else:
+                self._pose_finished(result, source)
+
+    def _pose_failed(self, message: str) -> None:
+        self._set_pose_status(f"Pose conversion failed: {message}")
+        self._analysis_progress(f"Pose conversion failed: {message}")
+
+    def _pose_finished(self, result, source: Path) -> None:
         converted = getattr(result.conversion_report, "converted_count", 0)
         skipped = getattr(result.conversion_report, "skipped_count", 0)
         zip_path = getattr(result.package, "zip_path", "")
+        self._pose_zips = tuple(getattr(result.package, "zip_paths", (Path(zip_path),) if zip_path else ()))
+        package_summary = _dim_package_summary(self._pose_zips)
+        self._refresh_package_actions()
         token_source = self._pose_token_source_for_build(source)
         try:
             self._record_pose_token_build(source, token_source=token_source)
@@ -1581,21 +1693,14 @@ class MainWindow(QMainWindow):
         self._advance_pose_generated_token_if_current(token_source)
         self._set_pose_status(
             f"Converted {converted} pose file(s).\n"
-            f"Skipped {skipped} file(s).\n"
-            f"Package built: {zip_path}"
+            f"Skipped {skipped} file(s).\n{package_summary}"
         )
-        self._analysis_progress(f"Pose package built: {zip_path}")
+        self._analysis_progress(package_summary)
 
     def open_pose_output_folder(self) -> None:
-        source_text = self.pose_source_edit.text().strip()
-        output_text = self.pose_output_edit.text().strip()
-        if output_text:
-            output_folder = Path(output_text)
-        elif source_text:
-            output_folder = self._package_output_folder(Path(source_text))
-            self.pose_output_edit.setText(str(output_folder))
-        else:
-            self._set_pose_status("No output folder selected.")
+        output_folder = self._pose_zips[0].parent if self._pose_zips else self.pose_converter_page.destination.path()
+        if output_folder is None:
+            self._set_pose_status("No export folder selected.")
             return
         output_folder.mkdir(parents=True, exist_ok=True)
         self.output_folder_opener(output_folder)
@@ -1773,13 +1878,14 @@ class MainWindow(QMainWindow):
 
     def _set_pose_status(self, message: str) -> None:
         self.pose_status_text.setPlainText(message)
+        self.pose_converter_page.show_status(bool(message))
 
     def apply_model_to_selected_row(self) -> None:
         if self.table_model.apply_model_to_row(self.table_view.currentIndex().row()):
             self._after_warning_resolution()
 
     def build_current_package(self) -> None:
-        if self._analyzing or self.product_page.is_running():
+        if self._shared_busy():
             return
         source_text = self.source_edit.text().strip()
         if not source_text:
@@ -1841,12 +1947,14 @@ class MainWindow(QMainWindow):
             result = build_dim_package(
                 fresh_scan,
                 self.current_contract,
-                self._package_output_folder(source),
+                self.dim_packager_page.destination.path(),
             )
         except Exception as exc:
             self._set_issue_lines([f"Package build failed: {exc}"])
             self._analysis_progress(f"Package build failed: {exc}")
             return
+        self._dim_zips = result.zip_paths
+        self._refresh_package_actions()
         token_source = self._product_token_source_for_build(source_identity)
         try:
             record_product_token_build(
@@ -1865,14 +1973,14 @@ class MainWindow(QMainWindow):
             return
         self._advance_generated_product_token_if_current(product, token_source, assigned_token)
         self._clear_product_token_warnings("product-token-collision", "product-token-registry")
-        self._analysis_progress(f"Package built: {result.zip_path}")
+        self._analysis_progress(_dim_package_summary(self._dim_zips))
 
     def open_output_folder(self) -> None:
         source_text = self.source_edit.text().strip()
         if not source_text:
             self._set_issue_lines(["No source selected."])
             return
-        output_folder = self._package_output_folder(Path(source_text))
+        output_folder = self._dim_zips[0].parent if self._dim_zips else self.dim_packager_page.destination.path()
         output_folder.mkdir(parents=True, exist_ok=True)
         self.output_folder_opener(output_folder)
 
@@ -1895,7 +2003,7 @@ class MainWindow(QMainWindow):
         product["product_image"] = self.product_image_path_edit.text().strip()
 
     def ask_model_for_current_source(self) -> None:
-        if self._analyzing:
+        if self._shared_busy():
             return
         source_text = self.source_edit.text().strip()
         if not source_text:
@@ -1940,6 +2048,7 @@ class MainWindow(QMainWindow):
             if ": " in line:
                 item.setData(Qt.ItemDataRole.UserRole, line.split(": ", 1)[1])
             self.issue_list.addItem(item)
+        self.issue_list.setVisible(bool(lines))
 
     def _apply_filter(self) -> None:
         self.table_model.set_filter_text(self.filter_edit.text())
@@ -2101,12 +2210,86 @@ class MainWindow(QMainWindow):
         self.analysis_worker = None
         self._set_analyzing(False)
 
+    def _shared_busy(self) -> bool:
+        return (self._analyzing or self._package_thread is not None or self.product_page.is_running()
+                or self.character_conversion_page.is_running() or self.settings_page.is_running())
+
     def _refresh_shared_controls(self) -> None:
-        busy = self._analyzing or self.product_page.is_running()
-        self.tabs.setTabEnabled(self.tabs.indexOf(self.settings_page), not busy)
-        self.settings_page.set_blocked(busy)
-        self.pose_convert_button.setEnabled(not busy)
+        busy = self._shared_busy()
+        active = self.tabs.currentIndex()
+        for index in range(self.tabs.count()):
+            enabled = not busy or index == active
+            self.tabs.setTabEnabled(index, enabled)
+            self.tabs.setTabToolTip(index, "" if enabled else "Wait for the current operation to finish.")
+        self.settings_button.setEnabled(not busy)
+        self.back_button.setEnabled(not busy)
+        self.settings_page.set_blocked(self._analyzing or self._package_thread is not None
+                                       or self.product_page.is_running() or self.character_conversion_page.is_running())
+        self.dim_packager_page.source_picker.setEnabled(not busy)
+        self.pose_converter_page.source_picker.setEnabled(not busy)
+        pose_ready = bool((value := self.pose_source_edit.text().strip()) and POSE_SOURCE.accepts(Path(value)))
+        self.pose_converter_page.options.setVisible(pose_ready)
+        self.pose_converter_page.options.setEnabled(not busy)
+        self.pose_convert_button.setEnabled(not busy and pose_ready)
+        package_busy = self._analyzing or self._package_thread is not None or self.settings_page.is_running()
+        self.character_conversion_page.set_blocked(package_busy or self.product_page.is_running())
+        self.product_page.set_blocked(package_busy or self.character_conversion_page.is_running())
+        self.dim_packager_page.destination.setEnabled(not busy)
         self._refresh_gather_controls()
+        self._refresh_package_actions()
+
+    def _refresh_package_actions(self) -> None:
+        busy = self._shared_busy()
+        available = bool(self.app_settings.dim_downloads_folder.strip())
+        for button, paths in ((self.dim_send_button, self._dim_zips), (self.pose_send_button, self._pose_zips)):
+            button.setVisible(bool(paths))
+            button.setText("Send ZIPs to DIM" if len(paths) > 1 else "Send ZIP to DIM")
+            button.setEnabled(available and not busy)
+            button.setToolTip("" if available else "Set the DIM downloads folder in Settings.")
+        self.pose_open_output_button.setVisible(bool(self._pose_zips))
+        self.pose_open_output_button.setEnabled(not busy)
+
+    def _send_package_to_dim(self, paths: tuple[Path, ...]) -> None:
+        configured = self.app_settings.dim_downloads_folder.strip()
+        if not paths or not configured or self._shared_busy():
+            return
+        folder = Path(configured).expanduser()
+        self._start_package_worker(
+            lambda progress, _: send_zips_to_dim(paths, folder, progress),
+            lambda count: self._analysis_progress(f"Sent {count} ZIP file(s) to DIM downloads."),
+            lambda message: self._analysis_progress(f"Could not send ZIP to DIM: {message}"),
+        )
+
+    def _start_package_worker(self, work, finished, failed) -> None:
+        self._package_thread = thread = QThread(self)
+        self._package_worker = worker = ProductWorker(work)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._analysis_progress)
+        self._package_success, self._package_failure = finished, failed
+        worker.finished.connect(self._package_worker_succeeded)
+        worker.failed.connect(self._package_worker_failed)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._package_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._refresh_shared_controls()
+        thread.start()
+
+    @Slot(object)
+    def _package_worker_succeeded(self, result) -> None:
+        self._package_success(result)
+
+    @Slot(str)
+    def _package_worker_failed(self, message) -> None:
+        self._package_failure(message)
+
+    @Slot()
+    def _package_thread_finished(self) -> None:
+        self._package_thread = self._package_worker = None
+        self._package_success = self._package_failure = None
+        self._refresh_shared_controls()
 
     def _set_analyzing(self, analyzing: bool) -> None:
         self._analyzing = analyzing
@@ -2116,13 +2299,10 @@ class MainWindow(QMainWindow):
         self.provider_combo.setEnabled(not analyzing)
         self.build_package_button.setEnabled(not analyzing)
         self.gather_button.setEnabled(not analyzing)
-        self.browse_file_button.setEnabled(not analyzing)
         self.go_to_output_folder_button.setEnabled(not analyzing)
         self.choose_product_image_button.setEnabled(not analyzing)
         self.pose_source_edit.setEnabled(not analyzing)
-        self.pose_browse_source_button.setEnabled(not analyzing)
         self.pose_output_edit.setEnabled(not analyzing)
-        self.pose_browse_output_button.setEnabled(not analyzing)
         self.pose_open_output_button.setEnabled(not analyzing)
         self._update_model_controls()
         self._refresh_shared_controls()
@@ -2317,16 +2497,6 @@ class MainWindow(QMainWindow):
         content_root = "" if product.get("source_kind") == "dsx" else str(product.get("content_root") or "")
         candidate = base / content_root / value if content_root else base / value
         return candidate
-
-    def _package_output_folder(self, source: Path, *, settings: AppSettings | None = None) -> Path:
-        settings = settings or self.app_settings
-        configured = settings.dim_downloads_folder or settings.default_output_folder
-        if configured:
-            return Path(configured)
-        if source.suffix.lower() == ".dsx" and source.parent.name.lower() == "support":
-            # Never place generated ZIPs inside an installed Runtime/Support folder.
-            return source.parent.parent.parent.parent / "Daz Forge Packages"
-        return source.parent / "Daz Forge Packages"
 
     def _matching_store(self, value: str) -> StoreSettings | None:
         key = value.strip().lower()
@@ -2675,6 +2845,12 @@ def _display_diff_value(value: Any) -> str:
     return str(value) or "-"
 
 
+def _dim_package_summary(paths: tuple[Path, ...]) -> str:
+    if len(paths) > 1:
+        return f"Built {len(paths)} DIM ZIPs in {paths[0].parent}. Install every part."
+    return f"Package built: {paths[0]}" if paths else "No ZIP file was reported."
+
+
 def _split_product_artists(value: str) -> list[str]:
     normalized = value.replace("\n", ";").replace(",", ";")
     return [part.strip() for part in normalized.split(";") if part.strip()]
@@ -2771,6 +2947,27 @@ def _library_info_icon() -> QIcon:
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
         stroke="#e8eaed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+    </svg>
+    """)
+
+
+def _help_icon() -> QIcon:
+    # Lucide Circle Help icon.
+    return _svg_icon(b"""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+        stroke="#e8eaed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/>
+      <path d="M12 17h.01"/>
+    </svg>
+    """)
+
+
+def _back_icon() -> QIcon:
+    # Lucide Arrow Left icon.
+    return _svg_icon(b"""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+        stroke="#e8eaed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>
     </svg>
     """)
 

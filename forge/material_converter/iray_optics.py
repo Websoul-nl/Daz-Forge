@@ -149,8 +149,10 @@ def diffuse_plan(source: SurfaceMaterial) -> DiffusePlan | None:
     return DiffusePlan(effect, constant(ch, "Translucency Weight"), tuple(base_tint), tuple(reflectance))
 
 
-def bake_diffuse_split(plan: DiffusePlan, base_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return the paired PBRSkin diffuse RGB and scalar transmission weight in linear space."""
+def bake_diffuse_split(
+    plan: DiffusePlan, base_rgb: np.ndarray, *, color: bool = True, weight: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Bake the requested PBRSkin diffuse and transmission weight maps in linear space."""
     pixels = np.asarray(base_rgb, dtype=np.float32)
     if (plan.mode not in (1, 2) or not pixels.ndim or pixels.shape[-1] != 3
             or not np.isfinite(pixels).all() or np.any((pixels < 0) | (pixels > 1))):
@@ -158,10 +160,26 @@ def bake_diffuse_split(plan: DiffusePlan, base_rgb: np.ndarray) -> tuple[np.ndar
     tint = (np.asarray(plan.base_tint, dtype=np.float32)
             * np.asarray(plan.reflectance_tint, dtype=np.float32)) ** DAZ_SWATCH_GAMMA
     effective = pixels * tint
-    peak = effective.max(axis=-1, keepdims=True)
-    diffuse = np.divide(effective, peak, out=np.ones_like(effective), where=peak > 0)
-    mono = effective.mean(axis=-1) if plan.mode == 1 else peak[..., 0]
-    return diffuse, 1 - (1 - plan.weight) * mono
+    peak = effective.max(axis=-1, keepdims=True) if color or (weight and plan.mode == 2) else None
+    diffuse = np.divide(effective, peak, out=np.ones_like(effective), where=peak > 0) if color else None
+    transmission = None
+    if weight:
+        mono = effective.mean(axis=-1) if plan.mode == 1 else peak[..., 0]
+        transmission = 1 - (1 - plan.weight) * mono
+    return diffuse, transmission
+
+
+def _supports_diffuse(target, weight):
+    channels = target.channels
+    return (native_pbr_target(target) and "Translucency Enable" in channels
+            and constant(channels, "Diffuse Enable") is not False
+            and constant(channels, "Makeup Enable") is not True
+            and ("Metallic Weight" not in channels or constant(channels, "Metallic Weight") == 0)
+            and _fits(target, "Translucency Weight", weight))
+
+
+def supports_baked_diffuse(target: SurfaceMaterial) -> bool:
+    return "diffuse" in target.channels and _supports_diffuse(target, 1)
 
 
 def diffuse_equivalence(
@@ -169,14 +187,9 @@ def diffuse_equivalence(
 ) -> dict[str, dict]:
     """Bind the matching scalar or a caller-baked (diffuse, weight) map pair."""
     plan = diffuse_plan(source)
-    if (plan is None or not native_pbr_target(target) or "Translucency Enable" not in target.channels
-            or constant(target.channels, "Diffuse Enable") is False
-            or constant(target.channels, "Makeup Enable") is True
-            or ("Metallic Weight" in target.channels and constant(target.channels, "Metallic Weight") != 0)):
+    if plan is None or not _supports_diffuse(target, plan.weight if plan.mode == 0 else 1):
         return {}
     ch = source.channels
-    if not _fits(target, "Translucency Weight", plan.weight if plan.mode == 0 else 1):
-        return {}
     patches = {"Translucency Enable": {"value": True}}
     if plan.mode == 0:
         patches["Translucency Weight"] = {"value": plan.weight}

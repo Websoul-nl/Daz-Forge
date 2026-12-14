@@ -78,7 +78,7 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox {
     placeholder-text-color: #a2adbb;
 }
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus,
-QPushButton:focus, QToolButton:focus, QTableView:focus, QListWidget:focus {
+QPushButton:focus, QToolButton:focus, QTableView:focus, QListWidget:focus, QTreeWidget#productInventory:focus {
     border-color: #8bb9ff;
 }
 QComboBox { padding-right: 28px; }
@@ -121,7 +121,7 @@ QHeaderView::section {
     background: #242b34; color: #dce5ef; border: 0;
     border-right: 1px solid #354050; border-bottom: 1px solid #354050; padding: 7px;
 }
-QTableView, QListWidget {
+QTableView, QListWidget, QTreeWidget#productInventory {
     background: #1d2229; alternate-background-color: #232a33; border: 1px solid #394451;
     border-radius: 5px; gridline-color: #343d48;
     selection-background-color: #32465c; selection-color: #f4f7fb;

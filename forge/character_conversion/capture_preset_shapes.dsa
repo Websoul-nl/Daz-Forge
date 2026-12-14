@@ -1,0 +1,113 @@
+(function () {
+    if (!/^ForgeHeadWear_[a-f0-9]{32}$/.test(App.instanceName())) return;
+    var report = {}, phase = "loading the local fit scene";
+    function check(ok, error) { if (!ok) throw new Error(error); }
+    function read(path) {
+        var file = new DzFile(path);
+        check(file.open(DzFile.ReadOnly), "Cannot read " + path);
+        var body = JSON.parse(file.read());
+        file.close();
+        return body;
+    }
+    function ready(node) {
+        var object = node.getObject();
+        check(object && object.getCurrentShape(), "No geometry for " + node.getLabel());
+        var lod = object.getCurrentShape().findProperty("lodlevel");
+        if (lod) lod.setValue(0);
+        return object;
+    }
+    function capture(object, node, count, withFaces) {
+        object.forceCacheUpdate(node);
+        var mesh = object.getCachedGeom(), vertices = [], faces = [];
+        check(mesh && mesh.getNumVertices() === count, "Unexpected vertex count for " + node.getLabel());
+        for (var i = 0; i < count; ++i) {
+            var p = mesh.getVertex(i);
+            vertices.push([p.x, p.y, p.z]);
+        }
+        if (withFaces) for (var j = 0; j < mesh.getNumFacets(); ++j) {
+            var f = mesh.getFacet(j);
+            faces.push([f.vertIdx1, f.vertIdx2, f.vertIdx3, f.vertIdx4 >= 0 ? f.vertIdx4 : -1]);
+        }
+        return {vertices: vertices, faces: faces};
+    }
+    function own(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
+    try {
+        var plan = read(App.scriptArgs[0]), mgr = App.getContentMgr();
+        mgr.setContentDirectories(plan.libraries, false);
+        check(mgr.openFile(plan.scene, true), "Cannot open the local scene");
+        var suit = Scene.findNodeByLabel(plan.suit);
+        check(suit && suit.inherits("DzFigure"), "No fitted G9 suit with this label");
+        var donor = suit.getFollowTarget();
+        check(donor && plan.figures.indexOf(donor.getName()) !== -1, "The suit does not follow a verified donor figure");
+        var source = ready(donor), target = ready(suit), controls = {}, keys = [];
+        for (var key in plan.ids) {
+            if (!own(plan.ids, key)) continue;
+            var id = plan.ids[key], modifier = source.findModifier(id);
+            var property = modifier && modifier.getValueControl ? modifier.getValueControl() : donor.findProperty(id);
+            check(property, "Cannot find the source control " + id);
+            keys.push(key);
+            controls[key] = property;
+            property.setValue(0);
+        }
+        phase = "projecting named shape deltas onto the temporary suit";
+        suit.setFollowTarget(null);
+        suit.clearGeneratedMorphs();
+        var utility = new DzTransferUtility(), names = [], projected = {};
+        check(utility.setSource(donor) && utility.setTarget(suit), "Cannot select the transfer pair");
+        for (var i = 0; i < plan.independent.length; ++i) names.push(plan.ids[plan.independent[i]]);
+        utility.setTransferSourceMorphs(DzTransferUtility.NameList);
+        utility.setMorphTransferList(names);
+        utility.setTransferMorphs(true);
+        utility.setTransferBinding(false);
+        utility.setTransferFaceGroups(false);
+        utility.setTransferRegionGroups(false);
+        utility.setTransferSelectionMap(false);
+        utility.setTransferMaterialGroups(false);
+        utility.setTransferTemplateMorphs(false);
+        utility.setTransferUVs(false);
+        utility.setTargetReplacesSource(false);
+        utility.setFitToFigure(false);
+        utility.setParentToFigure(false);
+        utility.setAddSmoothModifier(false);
+        utility.setLockViewOnTransfer(false);
+        utility.setAdjustTargetBase(false);
+        utility.setSilentImporters(true);
+        check(utility.doTransfer(), "Transfer Utility rejected the projection");
+        var out = utility.getTargetOutputFigure();
+        if (out) suit = out;
+        target = ready(suit);
+        for (var j = 0; j < plan.independent.length; ++j) {
+            var key = plan.independent[j], mf = target.findModifier(plan.ids[key]);
+            check(mf && mf.getValueControl(), "Transfer did not create " + plan.ids[key] + " on the suit");
+            projected[key] = mf.getValueControl();
+        }
+
+        report.states = {};
+        for (var i = 0; i < plan.states.length; ++i) {
+            var state = plan.states[i];
+            phase = "capturing " + state.key;
+            for (var j = 0; j < keys.length; ++j) controls[keys[j]].setValue(0);
+            for (var key in state.source) if (own(state.source, key)) controls[key].setValue(state.source[key]);
+            Scene.update();
+            for (var j = 0; j < plan.independent.length; ++j) {
+                var key = plan.independent[j], expected = own(state.weights, key) ? state.weights[key] : 0;
+                var actual = controls[key].getValue();
+                check(Math.abs(actual - expected) < .00001, plan.ids[key] + " has unexpected evaluated value " + actual);
+                projected[key].setValue(actual);
+            }
+            Scene.update();
+            report.states[state.key] = {
+                source: capture(source, donor, plan.source_count, i === 0),
+                guide: capture(target, suit, plan.target_count, i === 0)
+            };
+        }
+    } catch (error) {
+        report = {error: phase + ": " + error};
+    }
+    var file = new DzFile(App.scriptArgs[1]);
+    if (file.open(DzFile.WriteOnly)) {
+        file.write(JSON.stringify(report));
+        file.close();
+    }
+    App.delayedExit(report.error ? 1 : 0);
+}());

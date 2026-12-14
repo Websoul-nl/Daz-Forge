@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from random import Random
 import struct
 from urllib.parse import quote
 from uuid import UUID
@@ -13,8 +14,10 @@ from forge.analyzer.inventory import classify_inventory
 from forge.analyzer.review_contract import build_review_contract, contract_to_dict
 from forge.analyzer.source import scan_source
 from forge.analyzer.support import parse_support_metadata
+from forge.cancellation import OperationCancelled
 from forge.material_converter.package import build_dim_material_package
 from forge.packager import dim
+from forge.packager.dim_split import split_dim_package
 from forge.packager.identity import dim_package_identity
 from forge.pose_converter.product import build_converted_pose_dim_package
 
@@ -87,6 +90,89 @@ def test_destination_created_mid_build_is_not_replaced(tmp_path, monkeypatch):
     assert list(output.iterdir()) == [destination]
 
 
+def _oversize_source(tmp_path):
+    source = tmp_path / "Source"
+    random = Random(87)
+    for index in range(4):
+        write(source, f"Runtime/Textures/Artist/Map{index}.png", random.randbytes(4096))
+    return source
+
+
+def test_oversized_build_splits_into_one_product_with_two_labeled_dim_parts(tmp_path, monkeypatch):
+    source = _oversize_source(tmp_path)
+    preset_files = (
+        PRESET,
+        PRESET.removesuffix(".duf") + ".png",
+        "People/Genesis 9/Shapes/Apply.duf",
+        "People/Genesis 9/Shapes/Apply.tip.png",
+    )
+    for file in preset_files:
+        write(source, file, b"fixture")
+    limit = 16_000
+    monkeypatch.setattr(dim, "DIM_MAX_ARCHIVE_BYTES", limit)
+    contract = {"product": {"product_name": "Test Skin", "product_token": "12345", "global_id": GUID}}
+
+    result = dim.build_dim_package(scan_source(source), contract, tmp_path / "Output")
+
+    assert [p.name for p in result.zip_paths] == ["LOCAL00012345-01_TestSkin.zip", "LOCAL00012345-02_TestSkin.zip"]
+    files = set()
+    support = []
+    for number, path in enumerate(result.zip_paths, 1):
+        assert path.stat().st_size < limit
+        with zipfile.ZipFile(path) as archive:
+            assert archive.comment == dim.DIM_ARCHIVE_COMMENT
+            manifest = ET.fromstring(archive.read("Manifest.dsx"))
+            assert manifest.find("GlobalID").get("VALUE") == GUID
+            supplement = ET.fromstring(archive.read("Supplement.dsx"))
+            assert supplement.find("ProductName").get("VALUE") == f"Test Skin (Part {number} of 2)"
+            members = set(archive.namelist()) - {"Manifest.dsx", "Supplement.dsx"}
+            assert {f"Content/{file}" for file in preset_files} & members == (
+                {f"Content/{file}" for file in preset_files} if number == 2 else set()
+            )
+            assert members == {row.get("VALUE") for row in manifest.findall("File")}
+            assert not files & members
+            files.update(members)
+            for name in members:
+                if name.startswith("Content/Runtime/Support/"):
+                    if name.endswith(".dsx"):
+                        support.append((number, parse_support_metadata(archive.read(name))))
+                else:
+                    assert archive.read(name) == (source / name.removeprefix("Content/")).read_bytes()
+    assert files == set(result.installed_files)
+    (part, metadata), = support
+    assert part == 2 and metadata.global_id == GUID and metadata.product_token == "12345"
+    assert len(metadata.support_assets) == 8
+
+
+def test_splitting_an_existing_zip_leaves_it_and_any_colliding_part_alone(tmp_path):
+    original = dim.build_dim_package(scan_source(_oversize_source(tmp_path)), {}, tmp_path / "Original").zip_path
+    before = original.read_bytes()
+    output = tmp_path / "Parts"
+    collision = write(output, original.name.replace("-01_", "-02_"), b"already here")
+    with pytest.raises(FileExistsError, match=collision.name):
+        split_dim_package(original, output, max_bytes=14_000)
+    assert list(output.iterdir()) == [collision]
+    assert collision.read_bytes() == b"already here"
+    assert original.read_bytes() == before
+
+
+def test_cancelling_a_split_does_not_publish_any_parts(tmp_path):
+    original = dim.build_dim_package(scan_source(_oversize_source(tmp_path)), {}, tmp_path / "Original").zip_path
+    output = tmp_path / "Parts"
+    checks = 0
+
+    def cancel_during_copy():
+        nonlocal checks
+        checks += 1
+        if checks == 4:
+            raise OperationCancelled()
+
+    with pytest.raises(OperationCancelled):
+        split_dim_package(original, output, max_bytes=14_000, check_cancel=cancel_during_copy)
+    assert list(output.iterdir()) == []
+    assert original.is_file()
+
+
 @pytest.mark.parametrize("source_kind", ["folder", "zip", "dsx"])
 def test_streamed_members_use_zip64_only_when_needed(tmp_path, monkeypatch, source_kind):
     payloads = {"Props/Large.txt": b"A" * 4096, "Props/Small.txt": b"small"}
@@ -145,6 +231,8 @@ def test_explicit_identity_matches_material_dim_writer(tmp_path, selection):
     assert result.package_name == material.zip_path.name == "SHAUNCV00000007-02_SkinforG9.zip"
     assert result.support_path == "Runtime/Support/3D_SHARDS_7_Skin_for_G9.dsx"
     with zipfile.ZipFile(result.zip_path) as archive, zipfile.ZipFile(material.zip_path) as other:
+        assert archive.comment == other.comment == b"Packed with Daz Forge"
+        assert set(archive.namelist()) == set(other.namelist())
         for name in ("Manifest.dsx", "Supplement.dsx"):
             assert archive.read(name) == other.read(name)
         support = "Content/" + result.support_path

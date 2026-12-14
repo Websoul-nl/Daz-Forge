@@ -17,10 +17,15 @@ G9_UNCIRCUMCISED_MORPH = "body_bs_Uncircumcised_HD3"
 G9_UNCIRCUMCISED_CONTROL = "body_ctrl_Uncircumcised_HD3"
 
 
-def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str) -> dict:
+def bind_g9_material_hierarchy(
+    presets: Mapping[str, dict], *, asset_id: str, figure_patch: dict | None = None,
+    fitted_owners: frozenset[str] = frozenset(),
+) -> dict:
     """Combine converted selection presets under a G9 root and existing fitted nodes."""
-    if not presets or presets.keys() - G9_MATERIAL_OWNERS:
+    if not presets or presets.keys() - G9_MATERIAL_OWNERS - fitted_owners:
         raise ValueError("Choose supported native Genesis 9 material owners")
+    if figure_patch is not None and (G9_FIGURE not in presets or figure_patch["scene"].get("materials")):
+        raise ValueError("A figure patch must only animate parameters of the existing figure material")
     asset_id = _content_path(asset_id)
     if not asset_id.casefold().endswith(".duf"):
         raise ValueError("Material preset asset_id must end in .duf")
@@ -38,10 +43,12 @@ def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str) ->
         return bound
 
     scene["nodes"].append(selection_node(G9_FIGURE))
-    for owner in (G9_FIGURE, *(name for name in presets if name != G9_FIGURE)):
-        if owner not in presets:
-            continue
-        doc = deepcopy(presets[owner])
+    owners = sorted(presets, key=lambda name: name != G9_FIGURE)
+    entries = [(owner, owner, presets[owner]) for owner in owners]
+    if figure_patch is not None:
+        entries.append((G9_FIGURE, G9_FIGURE + "-patch", figure_patch))
+    for owner, namespace, preset in entries:
+        doc = deepcopy(preset)
         block = doc["scene"]
         if (
             doc["asset_info"]["type"] != "preset_material"
@@ -56,7 +63,7 @@ def bind_g9_material_hierarchy(presets: Mapping[str, dict], *, asset_id: str) ->
         if owner != G9_FIGURE:
             scene["nodes"].append(node)
         images = doc.get("image_library", [])
-        names = {unquote(image["id"]): f"{owner}-map-{index}" for index,image in enumerate(images)}
+        names = {unquote(image["id"]): f"{namespace}-map-{index}" for index,image in enumerate(images)}
         if len(names) != len(images):
             raise ValueError("Duplicate local material image ID")
         for image in images:

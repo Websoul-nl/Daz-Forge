@@ -102,9 +102,9 @@ def test_eyes_validate_figure_and_authored_uv_before_projection(conversion, monk
     calls = []
     original = character._Export.accessory
 
-    def observe(self, part, *args):
+    def observe(self, part, *args, **kwargs):
         calls.append(part)
-        return original(self, part, *args)
+        return original(self, part, *args, **kwargs)
 
     monkeypatch.setattr(character._Export, "accessory", observe)
     result = convert_character(*conversion, character_name="Eyes", variants_folder=folder)

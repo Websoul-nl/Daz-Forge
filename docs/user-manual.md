@@ -6,7 +6,7 @@ Daz Forge is a Windows desktop tool for preparing DAZ Studio content packages.
 
 Current tools:
 
-- Product: drop an installed DSX or ZIP once, review its available tasks, and export the selected work.
+- Full Product: drop an installed DSX or ZIP once, review its contents, and export the supported conversion or repack the original files.
 - DIM Packager: scan a product folder or ZIP, or gather a product from an installed Runtime/Support DSX, review Smart Content metadata, and build a DIM-style ZIP.
 - Pose Converters: convert poses between Genesis 8 and Genesis 9 and package the result.
 - Character Conversion: convert supported Genesis 8 and 8.1 material presets to Genesis 9 and export a rig-fitting script for an existing Genesis 9 morph.
@@ -60,6 +60,21 @@ or double-click:
 Start Daz Forge.bat
 ```
 
+On the first launch, **Forge Setup** offers three steps: connect DAZ Studio
+or add content library folders manually; choose the default export folder;
+and optionally confirm DIM's downloads folder. From the last step, **Open
+Settings** finishes setup and takes you to **Prepare Forge**. Skin conversion
+uses one prepared atlas per source profile: **2K** prepares faster and takes
+less disk space; **4K** gives finer UV remapping but takes longer and uses
+more space. This choice sets atlas resolution, not the size of every exported
+texture. **Skip for now** takes you to Full Product without applying setup
+choices. Check **Don't show at startup**
+to stop the prompt. **Settings > Run Setup Wizard** reopens it at any time.
+You do not need to prepare a Genesis profile just to repackage a ZIP.
+
+Use the **?** button at the top right or press **F1** for the current tool's
+help. The cog next to it opens Settings.
+
 ## Development Data
 
 `.codex-local` is scratch space. Forge and the standard tests do not read it.
@@ -75,31 +90,52 @@ Road Trip file.
 
 ## Drop A Product
 
-1. On **Product**, drop a ZIP or a DSX from an installed library's
+1. On **Full Product**, drop a ZIP or a DSX from an installed library's
    `Runtime/Support` folder, or use **Browse**. During inspection, Forge shows
    neighboring manifests checked separately from files resolved for the
    selected product. **Stop** cancels the inspection without keeping a partial
    review. ZIP inspection does not extract the archive.
 2. Choose **Repack as-is** for a package of the original owned files, or
-   **Convert** for supported tasks. Ready tasks are initially checked. Uncheck
-   any you don't need. Choose a full skin only when the product has multiple
-   choices, and confirm the UV only if the preset doesn't identify it.
+   **Convert** for all supported content. Expand a category in **Product
+   contents** to inspect its shapes, surfaces, or presets. **Export notes**
+   explains what is included and why separate meshes, such as wings or tails,
+   are left out. The list is read-only.
+   A source UV you confirm is only used for presets that did not identify their
+   UVs. Use **Character** for a single skin or a skin-only export.
 3. Edit the **Product name** before exporting. A confirmed G8-to-G9
    conversion can suggest **Darius 9** for **Darius 8**. **Product details**
    lets you edit the output store, vendor, artists, and product image without
    changing the source metadata. A repack keeps the original install
    identity when available; a conversion uses a separate identity.
-4. Click **Export Product**. Open the export folder or `Review.json` to see
-   what was copied, converted, or needs attention. When selecting both poses
-   and materials, Forge writes separate DIM ZIPs in the same export folder.
+4. Click **Package as-is** or **Export Product**. Open the export folder or `Review.json` to see
+   what was copied, converted, or needs attention. When a product has both poses
+   and materials to convert, Forge writes separate DIM ZIPs in the same export folder.
    The report records both the source metadata and the output identities.
 
+Forge automatically splits DIM archives at 2 GB into separate numbered ZIPs.
+Install every part, in order, into the same DAZ library. The parts share one
+product identity, and the final ZIP carries the Smart Content metadata for
+the whole product. **Send ZIPs to DIM** copies all the parts. When replacing a
+previous oversized export in DIM's downloads folder, move the old ZIP and
+its matching download `.dsx` aside before copying the new parts.
+
+Multi-skin exports keep each full skin in a distinct folder, grouped by the
+source material family. Partial variants in a family are converted with a
+reference skin from that family, rather than applied to every skin. Shared
+variants are converted once with a reference base. Identical generated maps
+are shared in the ZIP. **Review.json** lists presets that were blocked,
+skipped, or could not be converted.
+
+When a skin task needs a Genesis profile, its **Prepare** action takes you
+to that profile in Settings. Confirm **Prepare Forge**, then return to
+Full Product. If a library is missing, use **Open Setup** to check your mappings.
+
 **Copy only** means the original assets are eligible for a repack, not that
-Forge can convert their geometry or shaders. **DAZ handoff** means Shape is
-not an automated task. Use the existing Character Conversion rigging script
-after importing a G9 morph in DAZ. It doesn't create the converted shape
-or character-specific JCMs. A missing file can block a full repack, but
-independent ready conversion tasks can still be exported. Forge never
+Forge can convert their geometry or shaders. Reviewed Genesis 9 shape presets
+are included with the skins. **DAZ handoff** means the product's shapes still
+need a reviewed fit. The rigging utility under **Character > Advanced** can
+work with an imported G9 morph, but doesn't create the converted shape or
+character-specific JCMs. A missing file can block a full repack. Forge never
 changes the installed files and does not overwrite previous Product exports.
 ZIP inputs support repacking and supported pose conversion. To convert a
 skin from a ZIP, install it and drop the product's DSX instead.
@@ -111,18 +147,26 @@ Content review, UV overrides, or the rigging script.
 
 Daz Forge creates `config/settings.json` if it does not exist.
 
-Open Settings using the cog tab at the end of the tab row. Use it to set:
+Open Settings with the cog at the top right. Use the back arrow to return
+to your previous tool without losing your edits. Settings includes:
 
 - the DAZ Studio instance whose library mappings Forge uses
 - extra content library folders under **Advanced settings**
-- test library, meaning an optional clean DAZ content library for package validation and test installs
-- DIM downloads folder
-- package output folder
-- staging folder
+- a shared **Export folder**
+- optional **DIM downloads** for sending completed ZIPs to Install Manager
 - default store and DIM prefix
 - next product number
 - LM Studio and Ollama URLs
-- whether staging folders are preserved after builds
+
+Each export shows **Saving to** beside its action. **Change** sets a folder
+for this source only; **Use default export folder** clears the override.
+Without a configured default, Forge uses a nearby `Daz Forge Exports`
+folder outside the input folder or the installed DSX's library.
+**Send ZIP to DIM** copies completed packages without moving reports or
+staging files and will not overwrite a ZIP already in DIM downloads.
+Set **DIM downloads** to the Downloads folder already configured in DAZ
+Install Manager, whether it is the standard location or a custom folder.
+Forge does not change DIM's preferences.
 
 Choose your DAZ Studio release or saved named instance and click **Connect**.
 The **Executable** field shows the selected installation's path. If Forge
@@ -143,8 +187,6 @@ Both conversion tabs use the first listed library containing the Genesis 9
 base mesh and Base Multi UDIM UVs together. A previously saved Genesis 9
 base library is carried into the indexed list the next time Settings loads.
 Check Setup reports installed assets; it does not build transfer maps.
-Test library, staging folder and the keep-staging option are reserved settings;
-the current build does not use them.
 
 For base skin, choose a Genesis 8 or 8.1 Female/Male profile, select **2K**
 or **4K**, and click **Prepare Forge**. Choose **native UVs** for a skin
@@ -200,10 +242,12 @@ native G9 graft detail normals when the installed atlas matches the graft
 variant; source graft tangent-space normals are not transferred.
 Preparation does not include eyes, lashes, mouth,
 or nails. Skin texture resolution follows the input maps when exporting;
-the welded female graft keeps at least the selected atlas resolution. Base-color maps
-that are opaque over their UV coverage export as quality-90 JPEGs.
-Maps with meaningful alpha, overlays, and data maps such as bump, normal,
-roughness, and masks remain lossless PNGs.
+the welded female graft keeps at least the selected atlas resolution. Converted
+color maps, including base color and translucency, default to quality-90 JPEG
+when the transfer confirms that any alpha is just UV coverage. Data maps such
+as bump, normal, roughness, and masks use lossless 8-bit PNG. So do emission
+colors and maps with real transparency. Choose **Max quality (lossless PNG)** to keep converted
+color maps lossless too. Neither option changes texture resolution.
 
 Default store is `LOCAL USER`. This is the safest choice for private packages because DAZ Studio can rewrite unknown custom stores to `LOCAL USER` if you edit and save product metadata inside DAZ.
 
@@ -226,7 +270,8 @@ When source Smart Content contains a product token, Daz Forge reuses that token 
 ## DIM Packager Workflow
 
 1. Open the `DIM Packager` tab.
-2. Select a product folder or zip.
+2. Drop a product folder or ZIP, or choose **Browse**. The review panels
+   appear after analysis.
 3. Daz Forge scans user-facing files such as `.duf`, `.dsa`, `.dse`, and uncommon user-facing `.dsf` files.
 4. Review the grid:
    - Content Type
@@ -257,14 +302,19 @@ Generated packages include:
 
 Existing support files in the source are skipped and replaced with the newly generated support files.
 
+DIM ZIPs created by Forge carry the archive comment `Packed with Daz Forge`.
+It is a provenance note on the ZIP, not an installed file, texture mark, or
+tracking identifier. Repackaging can remove it. It is not required attribution
+and does not change the rights to the content.
+
 ## Gathering an Installed Product from DSX
 
 Use this workflow when you only have a product's installed DAZ library and
 want a redistributable **personal backup**/DIM-style package of its own files.
 
 1. Open **DIM Packager** and drop a `Runtime/Support/*.dsx` file into the
-   window, paste its path, or use **Browse File**.
-2. The **Analyze** button changes to **Gather**. Click **Gather**.
+   window or choose **Browse > Choose file**.
+2. Click **Gather**.
 3. Daz Forge reads `Assets` and `SupportAssets` from the DSX, resolves
    references in DSON DUF/DSF files (also gzip-compressed), and looks for
    referenced product-specific textures, morphs, and thumbnails.
@@ -303,20 +353,17 @@ If the source has a support image, Daz Forge can reuse it. Otherwise choose an i
 ## Pose Converter Workflow
 
 1. Open the `Pose Converters` tab.
-2. Choose a conversion preset:
+2. Drop a pose product ZIP, folder, or installed DSX. Once Forge has the
+   source, choose a conversion preset:
    - `Genesis 8 -> Genesis 9`
    - `Genesis 9 -> Genesis 8 Female`
    - `Genesis 9 -> Genesis 8 Male`
    - `Genesis 9 -> Genesis 8 Female + Male`
    - `Genesis 9 -> Genesis 8 Merged`
-3. Select a pose product zip, unpacked folder, or installed product DSX. You can drag a source onto the `Pose Converters` tab while that tab is open.
-4. Choose an output folder.
-5. Check product metadata:
-   - Product name
-   - Store
-   - Token
-   - GUID
-6. Click `Build Converted DIM Package`.
+3. Check the suggested product name. Open **Package identity** if you need
+   to edit store, token, or GUID.
+4. Check **Saving to** and click **Convert Poses**. The result shows the
+   converted and skipped counts and the location of the ZIP.
 
 The converter:
 
@@ -335,19 +382,27 @@ For Genesis 9 to Genesis 8, choose whether to create Female, Male, both separate
 
 The converter is not a perfect substitute for a DAZ-authored converter. Test a few poses visually in DAZ Studio.
 
-## Character Conversion
+## Character
 
 1. Drop an installed product DSX from its library's `Runtime/Support` folder
-   onto **Character Conversion**, or browse to it. Forge finds the full-skin
+   onto **Character**, or browse to it. Forge finds the full-skin
    DUFs listed in the product. Choose one when there is more than one. Only
    the product's listed material variants are considered; missing presets
    and other full skins appear in the report.
 2. To convert a loose full-skin DUF instead, drop or browse to it and
-   optionally select its variant folder. A preset may not declare its UVs;
-   confirm the source UV only when known.
-3. Enter the character name, select the library containing Genesis 9 Starter
-   Essentials, and choose an export folder outside your DAZ libraries. Click
-   **Export Materials**.
+   optionally select its variant folder under **Advanced**. A preset may not
+   declare its UVs; confirm the source UV only when known.
+3. Confirm the character name and export destination. If Forge needs a
+   Genesis 9 library or a source profile, use the displayed setup action.
+   Click **Export Materials** when the task is ready. Select **Skin only**
+   to export the chosen full skin and its maps, without separate makeup,
+   accessory, or anatomy presets.
+
+While Forge has a job running, stay on the active tab to see its progress.
+**Full Product** and **Character** exports have a **Cancel** button. Forge
+stops at a safe checkpoint, discards staged output, and keeps any previous
+exports. While cancelling, let the current step finish before starting
+another job.
 
 Iray Uber is the primary export for an Uber source. Check **Also export
 PBRSkin** for a second, approximate shader conversion. A PBRSkin source
@@ -362,7 +417,7 @@ not a combined skin texture. Forge uses the matching 2K bundle automatically
 when installed. To use a private 4K bundle, inspect the source, then check
 **Use a custom UV bundle**. **UV transfer override** accepts the collection
 root or an individual conversion folder. If the default is missing, the
-folder picker appears automatically. Older collections using root-level
+folder picker is available under **Advanced**. Older collections using root-level
 `<generation> <UV>.json` manifests still work. Forge does not guess another UV.
 
 Each conversion under `forge/material_converter/uv_transfers/` has a

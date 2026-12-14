@@ -7,15 +7,22 @@ from pathlib import Path
 from threading import Event
 from typing import Sequence
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from forge.character_conversion.prepare import ATLAS_PROFILES, DEFAULT_PROFILE, PrepareCancelled, prepare_transfer
 from forge.settings import load_settings
 from forge.ui.main_window import MainWindow
-from forge.ui.pages.product_page import PRODUCT_SUFFIXES
+from forge.ui.widgets.workflow import DIM_SOURCE, PRODUCT_SOURCE
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = tuple(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ("--review-preset-shapes",):
+        from forge.character_conversion.review_preset_shapes import main as review_shapes
+
+        review_shapes(argv[1:])
+        return 0
     parser = argparse.ArgumentParser(description="Launch the Daz Forge review UI.")
     parser.add_argument("source", nargs="?", type=Path, help="Optional product DSX, folder, or zip to inspect on launch.")
     parser.add_argument("--data-dir", type=Path, help="Folder for private settings, product IDs, and prepared atlases.")
@@ -46,12 +53,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                               args.prepare_profile or DEFAULT_PROFILE, studio=studio)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     window = MainWindow(app_settings=settings, settings_path=settings_path, **paths)
-    if args.source is not None and not args.source.is_dir() and args.source.suffix.casefold() in PRODUCT_SUFFIXES:
+    if args.source is not None and PRODUCT_SOURCE.accepts(args.source):
         window.product_page.set_source(args.source)
     elif args.source is not None:
-        window.set_source_path(args.source)
-        window.analyze_current_source()
+        if DIM_SOURCE.accepts(args.source):
+            window.set_source_path(args.source)
+            window.analyze_current_source()
+        else:
+            window.statusBar().showMessage(f"Unsupported source: {args.source}")
     window.show()
+    if args.source is None:
+        QTimer.singleShot(0, window.offer_setup_wizard)
     return app.exec()
 
 

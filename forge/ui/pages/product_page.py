@@ -2,37 +2,27 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from threading import Event
 from typing import Callable
 
 from PySide6.QtCore import QObject, QSignalBlocker, Qt, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QProgressBar, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
 from forge import product_workflow
-from forge.material_converter.character import UBER, UV_NAMES, PreparedTransfer, inspect_skin
-from forge.analyzer.scan_progress import InspectionCancelled, ScanControl, ScanProgress
+from forge.material_converter.character import UV_NAMES, PreparedTransfer
+from forge.analyzer.scan_progress import ScanControl, ScanProgress
+from forge.cancellation import Cancellation, OperationCancelled
+from forge.character_conversion.prepare import ATLAS_PROFILES
 from forge.library_setup import find_g9_library
-from forge.material_converter.pbr_presets import read_dson
 from forge.pose_converter.converter import PoseConversionPreset
 from forge.product_workflow import ProductExportResult, ProductInspection, TaskOption
 from forge.settings import AppSettings
-from forge.ui.theme import heading, set_status_tone
-
-
-_TASK_KEYS = ("package", "shape", "skin", "poses", "wardrobe", "props", "shaders")
-PRODUCT_SUFFIXES = frozenset({".dsx", ".zip"})
-
-
-def dropped_product(event) -> Path | None:
-    urls = event.mimeData().urls()
-    if len(urls) != 1 or not urls[0].isLocalFile():
-        return None
-    path = Path(urls[0].toLocalFile())
-    return path if path.suffix.casefold() in PRODUCT_SUFFIXES else None
+from forge.ui.theme import heading
+from forge.ui.widgets.product_inventory import ProductInventory
+from forge.ui.widgets.workflow import ExportDestination, PRODUCT_SOURCE, SourcePicker, send_zips_to_dim
 
 
 def configured_path(value: str) -> Path | None:
@@ -61,7 +51,7 @@ class ProductWorker(QObject):
     def run(self) -> None:
         try:
             result = self._work(self.progress.emit, self.scan_progress.emit)
-        except InspectionCancelled:
+        except OperationCancelled:
             self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -80,6 +70,7 @@ class ProductPage(QWidget):
         token_registry_path: Path | None = None,
         path_opener: Callable[[Path], None] | None = None,
         workflow=None,
+        open_setup: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -89,17 +80,17 @@ class ProductPage(QWidget):
         self._token_registry_path = token_registry_path
         self._open_path = path_opener or self._open_local_path
         self._workflow = workflow if workflow is not None else product_workflow
+        self._open_setup = open_setup
         self._source: Path | None = None
         self.inspection: ProductInspection | None = None
         self.result: ProductExportResult | None = None
         self._thread: QThread | None = None
+        self._blocked = False
         self._worker: ProductWorker | None = None
         self._operation = ""
-        self._inspection_stop: Event | None = None
+        self._stop: Cancellation | None = None
         self._suggested_name = ""
         self._task_options: tuple[TaskOption, ...] = ()
-        self._task_choices: dict[str, set[str]] = {}
-        self._skin_shaders: dict[tuple[Path, str], str] = {}
         self._retained = {}
 
         body = QWidget()
@@ -114,26 +105,20 @@ class ProductPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(scroll, 1)
-        content.addWidget(heading("Product"))
+        content.addWidget(heading("Full Product"))
 
-        self.source_label = _label("Drop a product DSX or ZIP", wrap=True)
-        self.source_label.setObjectName("productSourceDrop")
-        self.source_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.source_label.setMinimumHeight(108)
-        self.source_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.browse_button = QPushButton("Browse...")
+        self.source_picker = SourcePicker(PRODUCT_SOURCE, self.set_source, busy=self.is_running)
+        self.source_label = self.source_picker.label
+        self.browse_button = self.source_picker.browse
         self.inspect_button = QPushButton("Inspect Again")
         self.inspect_button.hide()
         self.stop_button = QPushButton("Stop")
         self.stop_button.setAccessibleName("Stop inspection")
         self.stop_button.setToolTip("Stop inspecting this product")
         self.stop_button.hide()
-        source_row = QHBoxLayout()
-        source_row.addWidget(self.source_label, 1)
-        source_row.addWidget(self.browse_button)
-        source_row.addWidget(self.inspect_button)
-        source_row.addWidget(self.stop_button)
-        content.addLayout(source_row)
+        self.source_picker.add_action(self.inspect_button)
+        self.source_picker.add_action(self.stop_button)
+        content.addWidget(self.source_picker)
         self.scan_counter = _label(wrap=True)
         self.scan_counter.setProperty("forgeRole", "muted")
         self.scan_counter.hide()
@@ -187,14 +172,13 @@ class ProductPage(QWidget):
         self.metadata_panel.hide()
 
         self.pose_target = QComboBox()
-        self.skin_combo = QComboBox()
-        self.skin_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.skin_combo.setMinimumContentsLength(20)
         self.uv_combo = QComboBox()
         self.uv_combo.addItem("Choose source UV", None)
         for uv in UV_NAMES:
             self.uv_combo.addItem(uv, uv)
         self.include_pbr = QCheckBox("Also export PBRSkin")
+        self.max_texture_quality = QCheckBox("Max quality (lossless PNG)")
+        self.max_texture_quality.setToolTip("Use 8-bit PNG instead of quality-90 JPEG for color maps. Resolution stays the same.")
         form = QFormLayout()
         form.setHorizontalSpacing(12)
         form.setVerticalSpacing(7)
@@ -204,40 +188,24 @@ class ProductPage(QWidget):
         form.addRow(self.metadata_toggle)
         form.addRow(self.metadata_panel)
         form.addRow("Pose &target", self.pose_target)
-        form.addRow("S&kin preset", self.skin_combo)
         form.addRow("Source &UV", self.uv_combo)
         form.addRow(self.include_pbr)
+        form.addRow(self.max_texture_quality)
         self._form = form
         editor_layout.addLayout(form)
 
-        self.task_checks: dict[str, QCheckBox] = {}
-        self.task_status: dict[str, QLabel] = {}
-        self._task_rows: dict[str, tuple[QWidget, QLabel]] = {}
-        task_section = QVBoxLayout()
-        task_section.setSpacing(3)
-        task_section.addWidget(heading("Export checklist", section=True))
-        for index, key in enumerate(_TASK_KEYS):
-            row = QWidget()
-            if index % 2:
-                row.setProperty("forgeSurface", "stripe")
-            grid = QGridLayout(row)
-            grid.setContentsMargins(7, 1, 7, 1)
-            grid.setColumnMinimumWidth(0, 158)
-            grid.setColumnMinimumWidth(1, 132)
-            grid.setColumnStretch(2, 1)
-            check = QCheckBox()
-            status = _label()
-            description = _label(wrap=True)
-            description.setProperty("forgeRole", "muted")
-            grid.addWidget(check, 0, 0)
-            grid.addWidget(status, 0, 1)
-            grid.addWidget(description, 0, 2)
-            check.toggled.connect(lambda checked, task=key: self._task_toggled(task, checked))
-            self.task_checks[key] = check
-            self.task_status[key] = status
-            self._task_rows[key] = row, description
-            task_section.addWidget(row)
-        editor_layout.addLayout(task_section)
+        self.inventory = ProductInventory()
+        self.inventory.currentItemChanged.connect(self._show_task_detail)
+        self.task_detail = _label(wrap=True)
+        self.task_detail.setProperty("forgeRole", "muted")
+        self.setup_button = QPushButton()
+        self.setup_button.hide()
+        self._setup_profile = ""
+        self.setup_button.clicked.connect(self._recover_setup)
+        editor_layout.addWidget(heading("Product contents", section=True))
+        editor_layout.addWidget(self.inventory)
+        editor_layout.addWidget(self.task_detail)
+        editor_layout.addWidget(self.setup_button, alignment=Qt.AlignmentFlag.AlignLeft)
         self.diagnostics = _label(wrap=True)
         self.diagnostics.setProperty("forgeRole", "muted")
         self.diagnostics.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -258,19 +226,13 @@ class ProductPage(QWidget):
         footer_layout = QVBoxLayout(self.footer)
         footer_layout.setContentsMargins(24, 8, 24, 9)
         footer_layout.setSpacing(5)
-        self.output_edit = QLineEdit(self._settings().default_output_folder)
-        self.output_edit.setAcceptDrops(False)
-        self.output_edit.setPlaceholderText("Default export folder")
+        self.destination = ExportDestination(self._settings)
+        self.output_edit = self.destination.override
         self.output_row = QWidget()
         self.output_row.setObjectName("productOutputRow")
         output_layout = QHBoxLayout(self.output_row)
         output_layout.setContentsMargins(0, 0, 0, 0)
-        output_label = _label("&Output folder")
-        output_label.setBuddy(self.output_edit)
-        output_layout.addWidget(output_label)
-        self.browse_output_button = QPushButton("Browse...")
-        output_layout.addWidget(self.output_edit, 1)
-        output_layout.addWidget(self.browse_output_button)
+        output_layout.addWidget(self.destination, 1)
         self.export_button = QPushButton("Export Product")
         self.export_button.setObjectName("primaryProductExportButton")
         self.export_button.setEnabled(False)
@@ -287,7 +249,13 @@ class ProductPage(QWidget):
         self.progress.setFixedHeight(6)
         self.progress.hide()
         footer_layout.addWidget(self.progress)
-        footer_layout.addWidget(self.status)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status, 1)
+        self.cancel_export_button = QPushButton("Cancel")
+        self.cancel_export_button.setAccessibleName("Cancel product export")
+        self.cancel_export_button.hide()
+        status_row.addWidget(self.cancel_export_button)
+        footer_layout.addLayout(status_row)
         layout.addWidget(self.footer)
         self.footer.hide()
 
@@ -300,73 +268,56 @@ class ProductPage(QWidget):
         result_actions = QHBoxLayout()
         self.open_output_button = QPushButton("Open Export Folder")
         self.open_report_button = QPushButton("Open Report")
+        self.send_to_dim_button = QPushButton("Send ZIP to DIM")
         result_actions.addWidget(self.open_output_button)
         result_actions.addWidget(self.open_report_button)
+        result_actions.addWidget(self.send_to_dim_button)
         result_actions.addStretch(1)
         result_layout.addLayout(result_actions)
         self.result_panel.hide()
         content.addWidget(self.result_panel)
         content.addStretch(1)
 
-        self.browse_button.clicked.connect(self._browse_source)
         self.inspect_button.clicked.connect(self.inspect_source)
-        self.stop_button.clicked.connect(self.stop_inspection)
+        self.stop_button.clicked.connect(self._request_cancel)
+        self.cancel_export_button.clicked.connect(self._request_cancel)
         self.metadata_toggle.toggled.connect(self._show_metadata)
         self.browse_image_button.clicked.connect(self._browse_image)
         self.mode_combo.currentIndexChanged.connect(self._mode_or_target_changed)
         self.pose_target.currentIndexChanged.connect(self._mode_or_target_changed)
-        self.skin_combo.currentIndexChanged.connect(self._skin_changed)
         self.uv_combo.currentIndexChanged.connect(self._refresh_tasks)
         self.name_edit.textChanged.connect(self._update_export)
         self.store_edit.textChanged.connect(self._update_identity_preview)
         self.repack_token_edit.textChanged.connect(self._update_identity_preview)
         self.output_edit.textChanged.connect(self._update_export)
-        self.browse_output_button.clicked.connect(self._browse_output)
         self.export_button.clicked.connect(self.export_product)
         self.open_output_button.clicked.connect(self._open_output)
         self.open_report_button.clicked.connect(self._open_report)
+        self.send_to_dim_button.clicked.connect(self._send_to_dim)
 
     def is_running(self) -> bool:
         return self._thread is not None
 
     def dragEnterEvent(self, event) -> None:
-        if not self.is_running() and dropped_product(event) is not None:
-            event.acceptProposedAction()
+        self.source_picker.dragEnterEvent(event)
 
     def dropEvent(self, event) -> None:
-        path = dropped_product(event)
-        if path is not None and self.set_source(path):
-            event.acceptProposedAction()
+        self.source_picker.dropEvent(event)
 
     def set_source(self, path: Path) -> bool:
-        if self.is_running() or path.suffix.casefold() not in PRODUCT_SUFFIXES:
+        if self.is_running() or self._blocked or not PRODUCT_SOURCE.accepts(path):
             return False
         source = path.resolve()
         if source != self._source:
             self._retained = {}
             self.inspection = None
-            self.output_edit.setText(self._settings().default_output_folder)
         self._source = source
-        self.source_label.setText(self._source.name)
-        self.source_label.setMinimumHeight(48)
-        self.source_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self.source_label.setToolTip(str(self._source))
-        self.source_label.setAccessibleDescription(str(self._source))
+        self.destination.set_source(source)
+        self.source_picker.show_source(source)
         self.inspect_button.show()
         self.footer.show()
         self.inspect_source()
         return True
-
-    def _browse_source(self) -> None:
-        start = str(self._source.parent) if self._source else ""
-        file_name, _ = QFileDialog.getOpenFileName(self, "Select Product", start, "DAZ products (*.dsx *.zip)")
-        if file_name:
-            self.set_source(Path(file_name))
-
-    def _browse_output(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select Export Folder", str(self._output_path() or ""))
-        if folder:
-            self.output_edit.setText(folder)
 
     def _browse_image(self) -> None:
         start = self.image_edit.text().strip() or (str(self._source.parent) if self._source else "")
@@ -375,22 +326,13 @@ class ProductPage(QWidget):
             self.image_edit.setText(file_name)
 
     def _output_path(self) -> Path | None:
-        configured = configured_path(self.output_edit.text())
-        if configured is not None or self._source is None:
-            return configured
-        parent = self._source.parent
-        if parent.name.casefold() == "support" and parent.parent.name.casefold() == "runtime":
-            parent = parent.parent.parent.parent
-        return parent / "Daz Forge Exports"
+        return self.destination.path()
 
     def _mode(self) -> str:
         return self.mode_combo.currentData()
 
     def _preset(self) -> PoseConversionPreset:
         return self.pose_target.currentData() or PoseConversionPreset.G8_TO_G9
-
-    def _skin(self) -> Path | None:
-        return self.skin_combo.currentData()
 
     def _show_metadata(self, expanded: bool) -> None:
         self.metadata_panel.setVisible(expanded)
@@ -403,8 +345,8 @@ class ProductPage(QWidget):
 
     def settings_changed(self, previous: AppSettings) -> None:
         settings = self._settings()
-        if self.output_edit.text().strip() in ("", previous.default_output_folder):
-            self.output_edit.setText(settings.default_output_folder)
+        self.destination.refresh()
+        self._update_dim_action()
         if (
             self.inspection is not None and not self.inspection.metadata.store_id
             and self.store_edit.text().strip() == previous.default_store.store_id
@@ -420,8 +362,9 @@ class ProductPage(QWidget):
     def _clear_inspection(self) -> None:
         self.inspection = None
         self._task_options = ()
-        self._task_choices.clear()
-        self._skin_shaders.clear()
+        with QSignalBlocker(self.inventory):
+            self.inventory.clear()
+            self.inventory.categories.clear()
         self.editor.hide()
         self.output_row.hide()
         self.scan_counter.clear()
@@ -430,27 +373,29 @@ class ProductPage(QWidget):
         self._clear_result()
 
     def inspect_source(self) -> None:
-        if self._source is None or self.is_running():
+        if self._source is None or self.is_running() or self._blocked:
             return
         self._remember_edits()
         self._clear_inspection()
         source = self._source
         libraries = tuple(Path(root).expanduser() for root in self._settings().effective_libraries)
-        self._inspection_stop = stop = Event()
+        stop = Cancellation()
         self._start(
             "Inspection", "Inspecting product...",
             lambda progress, notify: self._workflow.inspect_product(
                 source, libraries=libraries, progress=progress,
-                control=ScanControl(notify=notify, cancelled=stop.is_set),
+                control=ScanControl(notify=notify, cancelled=stop.requested),
             ),
+            stop=stop,
         )
 
     @Slot()
-    def stop_inspection(self) -> None:
-        if self._inspection_stop is not None and self.is_running():
-            self._inspection_stop.set()
+    def _request_cancel(self) -> None:
+        if self._stop is not None and self.is_running():
+            self._stop.request()
             self.stop_button.setEnabled(False)
-            self.status.setText("Stopping inspection...")
+            self.cancel_export_button.setEnabled(False)
+            self.status.setText("Stopping inspection..." if self._operation == "Inspection" else "Cancelling export...")
 
     def _remember_edits(self) -> None:
         if self.inspection is None:
@@ -466,13 +411,13 @@ class ProductPage(QWidget):
         )
         self._retained = {key: edit.text() for key, edit, initial in fields if edit.text() != initial}
         self._retained.update(mode=self._mode(), preset=self._preset(),
-                              choices={mode: set(keys) for mode, keys in self._task_choices.items()})
+                              uv=self.uv_combo.currentData(), include_pbr=self.include_pbr.isChecked(),
+                              max_texture_quality=self.max_texture_quality.isChecked())
 
     def _apply_inspection(self, inspection: ProductInspection) -> None:
         self.inspection = inspection
         metadata = inspection.metadata
         edits, self._retained = self._retained, {}
-        self._task_choices.update(edits.get("choices", {}))
         self.generation_label.setText(f"Source generation: {inspection.generation}" if inspection.generation else "")
         self.vendor_edit.setText(edits.get("vendor", metadata.vendor))
         self.store_edit.setText(edits.get("store", metadata.store_id or self._settings().default_store.store_id))
@@ -484,7 +429,7 @@ class ProductPage(QWidget):
         self.diagnostics_toggle.setText(f"Review notes ({len(inspection.diagnostics)})")
         self.diagnostics_toggle.setChecked(False)
         self.diagnostics_toggle.setVisible(bool(inspection.diagnostics))
-        with QSignalBlocker(self.mode_combo), QSignalBlocker(self.pose_target), QSignalBlocker(self.skin_combo):
+        with QSignalBlocker(self.mode_combo), QSignalBlocker(self.pose_target):
             self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(edits.get("mode"))))
             self.pose_target.clear()
             generation = inspection.generation.strip().casefold()
@@ -496,17 +441,12 @@ class ProductPage(QWidget):
             for preset in presets:
                 self.pose_target.addItem(preset.label, preset)
             self.pose_target.setCurrentIndex(max(0, self.pose_target.findData(edits.get("preset"))))
-            self.skin_combo.clear()
-            if len(inspection.skin_choices) != 1:
-                self.skin_combo.addItem("Choose a skin preset", None)
-            for candidate in inspection.skin_choices:
-                self.skin_combo.addItem(candidate.label, candidate.path)
-                self.skin_combo.setItemData(self.skin_combo.count() - 1, str(candidate.path), Qt.ItemDataRole.ToolTipRole)
         self._suggested_name = self._workflow.suggest_output_name(inspection, self._mode(), self._preset())
         self.name_edit.setText(edits.get("name", self._suggested_name))
         with QSignalBlocker(self.uv_combo):
-            self.uv_combo.setCurrentIndex(0)
-        self.include_pbr.setChecked(False)
+            self.uv_combo.setCurrentIndex(max(0, self.uv_combo.findData(edits.get("uv"))))
+        self.include_pbr.setChecked(edits.get("include_pbr", False))
+        self.max_texture_quality.setChecked(edits.get("max_texture_quality", False))
         self.editor.show()
         self.output_row.show()
         self.status.setText("Inspection complete")
@@ -518,12 +458,6 @@ class ProductPage(QWidget):
             if self.name_edit.text() == self._suggested_name:
                 self.name_edit.setText(name)
             self._suggested_name = name
-        self._refresh_tasks()
-
-    def _skin_changed(self) -> None:
-        with QSignalBlocker(self.uv_combo):
-            self.uv_combo.setCurrentIndex(0)
-        self.include_pbr.setChecked(False)
         self._refresh_tasks()
 
     def _refresh_tasks(self) -> None:
@@ -541,79 +475,59 @@ class ProductPage(QWidget):
             "Repack keeps the source token and GUID when available." if mode == "repack"
             else "Converted packages get separate install identities."
         )
-        skin = self._skin() if mode == "convert" else None
-        uv = self.uv_combo.currentData() if skin is not None else None
+        skins = self.inspection.skin_choices if mode == "convert" and self._preset() is PoseConversionPreset.G8_TO_G9 else ()
+        needs_uv = any(choice.source is None for choice in skins)
+        uv = self.uv_combo.currentData() if needs_uv else None
+        calibration = product_workflow.local_shape_calibration(self._token_registry_path)
+        shape_options = {"shape_calibration": calibration} if calibration else {}
         self._task_options = self._workflow.task_options(
-            self.inspection, mode=mode, preset=self._preset(), skin=skin,
-            g9_library=find_g9_library(self._settings().effective_libraries) if skin is not None else None, uv=uv,
-            prepared_transfer=self._prepared_transfer() if skin is not None else None,
+            self.inspection, mode=mode, preset=self._preset(), skin=None,
+            g9_library=find_g9_library(self._settings().effective_libraries) if skins else None, uv=uv,
+            prepared_transfer=self._prepared_transfer() if skins else None,
+            **shape_options,
         )
         options = {option.key: option for option in self._task_options}
-        excluded = self._task_choices.get(mode, set())
-        for key, (row, description) in self._task_rows.items():
-            option = options.get(key)
-            row.setVisible(option is not None)
-            if option is None:
-                continue
-            check = self.task_checks[key]
-            label = option.label.replace("&", "&&")
-            check.setText(f"{label} ({option.count})")
-            check.setToolTip(option.description)
-            check.setEnabled(option.ready)
-            with QSignalBlocker(check):
-                check.setChecked(option.ready and key not in excluded)
-            self.task_status[key].setText(option.status)
-            tone = ("ready" if option.ready else "handoff" if option.status in {"DAZ handoff", "Copy only"}
-                    else "review" if option.status in {"Needs a choice", "Needs attention"} else "quiet")
-            set_status_tone(self.task_status[key], tone)
-            description.setText(option.description)
+        skin_option = options.get("skin")
+        self._setup_profile = getattr(skin_option, "setup_profile", "") or ""
+        recovery = getattr(skin_option, "setup_action", "")
+        self.setup_button.setVisible(bool(self._open_setup and recovery))
+        profile = ATLAS_PROFILES.get(self._setup_profile)
+        self.setup_button.setText(f"Prepare {profile.label}" if profile else "Open Setup")
+        with QSignalBlocker(self.inventory):
+            self.inventory.show_product(self.inspection, self._task_options)
+        self._show_task_detail()
 
         poses = options.get("poses")
         self._form.setRowVisible(self.pose_target, bool(poses and poses.count and self.pose_target.count() > 1))
-        self._form.setRowVisible(self.skin_combo, mode == "convert" and len(self.inspection.skin_choices) > 1)
-        candidate = next((choice for choice in self.inspection.skin_choices if choice.path == skin), None)
-        self._form.setRowVisible(self.uv_combo, candidate is not None and candidate.source is None)
-        shader = candidate.source.shader if candidate is not None and candidate.source is not None else ""
-        if not shader and skin is not None and uv:
-            cache_key = skin, uv
-            if cache_key not in self._skin_shaders:
-                try:
-                    self._skin_shaders[cache_key] = inspect_skin(read_dson(skin), uv).shader
-                except (OSError, ValueError, KeyError):
-                    self._skin_shaders[cache_key] = ""
-            shader = self._skin_shaders[cache_key]
-        self._form.setRowVisible(
-            self.include_pbr, shader == UBER and "skin" in options and self.task_checks["skin"].isChecked()
-        )
+        self._form.setRowVisible(self.uv_combo, needs_uv)
+        self.uv_combo.setItemText(0, "Choose UV for unlabelled presets" if len(skins) > 1 else "Choose source UV")
+        self._form.setRowVisible(self.include_pbr, bool(skin_option and skin_option.can_export_pbr))
+        self._form.setRowVisible(self.max_texture_quality, bool(mode == "convert" and skin_option and skin_option.count))
         self._update_export()
 
-    def _task_toggled(self, key: str, checked: bool) -> None:
-        excluded = self._task_choices.setdefault(self._mode(), set())
-        if checked:
-            excluded.discard(key)
-        else:
-            excluded.add(key)
-        if key == "skin":
-            self._refresh_tasks()
-        else:
-            self._update_export()
+    def _show_task_detail(self) -> None:
+        text = self.inventory.current_note()
+        self.task_detail.setText(text)
+        self.task_detail.setVisible(bool(text))
 
-    def _selected_tasks(self) -> tuple[str, ...]:
-        return tuple(
-            option.key for option in self._task_options
-            if option.ready and self.task_checks[option.key].isChecked()
-        )
+    def _ready_tasks(self) -> tuple[str, ...]:
+        return tuple(option.key for option in self._task_options if option.ready)
 
     def _update_export(self) -> None:
+        self.export_button.setText("Package as-is" if self._mode() == "repack" else "Export Product")
         self.export_button.setEnabled(
-            not self.is_running() and self.inspection is not None and bool(self.name_edit.text().strip())
-            and bool(self._selected_tasks()) and self._output_path() is not None
+            not self.is_running() and not self._blocked and self.inspection is not None and bool(self.name_edit.text().strip())
+            and bool(self._ready_tasks()) and not any(option.requires_setup for option in self._task_options)
+            and self._output_path() is not None
         )
-        self.output_edit.setPlaceholderText(str(self._output_path() or "Default export folder"))
         self._update_identity_preview()
 
+    def _recover_setup(self) -> None:
+        if self._open_setup is not None:
+            self._open_setup(self._setup_profile)
+
     def _request(self):
-        tasks = self._selected_tasks()
+        tasks = self._ready_tasks()
         return self._workflow.ProductRequest(
             mode=self._mode(),
             metadata=replace(
@@ -626,9 +540,9 @@ class ProductPage(QWidget):
             ),
             tasks=tasks,
             preset=self._preset(),
-            skin=self._skin() if "skin" in tasks else None,
             include_pbr="skin" in tasks and not self.include_pbr.isHidden() and self.include_pbr.isChecked(),
-            uv=self.uv_combo.currentData() if "skin" in tasks else None,
+            uv=self.uv_combo.currentData() if "skin" in tasks and not self.uv_combo.isHidden() else None,
+            max_texture_quality="skin" in tasks and self.max_texture_quality.isChecked(),
         )
 
     def _update_identity_preview(self) -> None:
@@ -637,7 +551,7 @@ class ProductPage(QWidget):
         preview = getattr(self._workflow, "preview_install_identities", None)
         if preview is None:
             return
-        if not self._selected_tasks() or not self.name_edit.text().strip():
+        if not self._ready_tasks() or not self.name_edit.text().strip():
             self.install_preview.clear()
             return
         try:
@@ -651,7 +565,7 @@ class ProductPage(QWidget):
         ))
 
     def export_product(self) -> None:
-        if self.inspection is None or self.is_running():
+        if self.inspection is None or self.is_running() or self._blocked:
             return
         self._refresh_tasks()
         if not self.export_button.isEnabled():
@@ -662,16 +576,20 @@ class ProductPage(QWidget):
         g9_library = find_g9_library(self._settings().effective_libraries) if "skin" in request.tasks else None
         prepared_transfer = self._prepared_transfer() if "skin" in request.tasks else None
         self._clear_result()
+        stop = Cancellation()
         self._start(
             "Export", "Exporting product...",
             lambda progress, _: self._workflow.export_product(
                 inspection, request, output_dir=output, g9_library=g9_library,
                 token_registry_path=self._token_registry_path, progress=progress, prepared_transfer=prepared_transfer,
+                control=ScanControl(cancelled=stop.requested),
             ),
+            stop=stop,
         )
 
-    def _start(self, operation: str, message: str, work: Callable) -> None:
+    def _start(self, operation: str, message: str, work: Callable, *, stop: Cancellation | None = None) -> None:
         self._operation = operation
+        self._stop = stop
         self._thread = thread = QThread(self)
         self._worker = worker = ProductWorker(work)
         worker.moveToThread(thread)
@@ -680,7 +598,7 @@ class ProductPage(QWidget):
         worker.scan_progress.connect(self._on_scan_progress)
         worker.finished.connect(self._finished)
         worker.failed.connect(self._failed)
-        worker.cancelled.connect(self._inspection_cancelled)
+        worker.cancelled.connect(self._operation_cancelled)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
         worker.cancelled.connect(thread.quit)
@@ -696,11 +614,13 @@ class ProductPage(QWidget):
         if self._operation == "Inspection":
             self.stop_button.setEnabled(False)
             if self._stop_requested():
-                self._inspection_cancelled()
+                self._operation_cancelled()
                 return
             self._apply_inspection(result)
             self.scan_counter.setText(f"{len(result.scan.files):,} files in product")
             self.scan_counter.show()
+        elif self._operation == "Send to DIM":
+            self.status.setText(f"Sent {result} ZIP file(s) to DIM downloads.")
         else:
             self.result = result
             labels = {option.key: option.label for option in self._task_options}
@@ -709,6 +629,7 @@ class ProductPage(QWidget):
             )
             self.result_text.setText(f"{result.folder}\n{outcomes}".rstrip())
             self.result_panel.show()
+            self._update_dim_action()
             self.status.setText(
                 "Export finished with items to review" if any(item.status == "Needs review" for item in result.outcomes)
                 else "Export complete"
@@ -716,14 +637,12 @@ class ProductPage(QWidget):
 
     @Slot(str)
     def _failed(self, message: str) -> None:
-        if self._stop_requested():
-            self._inspection_cancelled()
-        else:
-            self.stop_button.setEnabled(False)
-            self.status.setText(f"{self._operation} failed: {message}")
+        self.stop_button.setEnabled(False)
+        self.cancel_export_button.setEnabled(False)
+        self.status.setText(f"{self._operation} failed: {message}")
 
     def _stop_requested(self) -> bool:
-        return self._inspection_stop is not None and self._inspection_stop.is_set()
+        return self._stop is not None and self._stop.requested()
 
     @Slot(str)
     def _progress_message(self, message: str) -> None:
@@ -738,14 +657,16 @@ class ProductPage(QWidget):
             self.scan_counter.show()
 
     @Slot()
-    def _inspection_cancelled(self) -> None:
-        self.status.setText("Inspection stopped. No partial result was kept.")
+    def _operation_cancelled(self) -> None:
+        message = ("Inspection stopped. No partial result was kept." if self._operation == "Inspection"
+                   else "Export cancelled. No new files were published.")
+        self.status.setText(message)
 
     @Slot()
     def _thread_done(self) -> None:
         self._thread = None
         self._worker = None
-        self._inspection_stop = None
+        self._stop = None
         self._set_running(False)
 
     def _set_running(self, running: bool) -> None:
@@ -754,10 +675,47 @@ class ProductPage(QWidget):
         scanning = running and self._operation == "Inspection"
         self.stop_button.setEnabled(scanning)
         self.stop_button.setVisible(scanning)
+        cancellable_export = running and self._operation == "Export"
+        self.cancel_export_button.setEnabled(cancellable_export)
+        self.cancel_export_button.setVisible(cancellable_export)
         self.editor.setEnabled(not running)
+        self.destination.setEnabled(not running)
+        self._update_dim_action()
         self.progress.setVisible(running)
         self._update_export()
         self.busy_changed.emit(running)
+
+    def set_blocked(self, blocked: bool) -> None:
+        self._blocked = blocked
+        editable = not blocked and not self.is_running()
+        self.source_picker.setEnabled(not blocked)
+        self.browse_button.setEnabled(editable)
+        self.inspect_button.setEnabled(editable)
+        self.destination.setEnabled(editable)
+        self.setup_button.setEnabled(editable)
+        self._update_export()
+        self._update_dim_action()
+
+    def _dim_zips(self) -> tuple[Path, ...]:
+        return tuple(path for outcome in self.result.outcomes for path in outcome.files
+                     if path.suffix.casefold() == ".zip") if self.result else ()
+
+    def _update_dim_action(self) -> None:
+        zips = self._dim_zips()
+        self.send_to_dim_button.setVisible(bool(zips))
+        self.send_to_dim_button.setText("Send ZIPs to DIM" if len(zips) > 1 else "Send ZIP to DIM")
+        available = bool(self._settings().dim_downloads_folder.strip())
+        self.send_to_dim_button.setEnabled(available and not self.is_running() and not self._blocked)
+        self.send_to_dim_button.setToolTip("" if available else "Set the DIM downloads folder in Settings.")
+
+    def _send_to_dim(self) -> None:
+        folder = configured_path(self._settings().dim_downloads_folder)
+        zips = self._dim_zips()
+        if folder is None or not zips or self.is_running() or self._blocked:
+            return
+
+        self._start("Send to DIM", "Sending ZIPs to DIM downloads...",
+                    lambda progress, _: send_zips_to_dim(zips, folder, progress))
 
     def _clear_result(self) -> None:
         self.result = None

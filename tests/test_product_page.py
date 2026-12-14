@@ -21,7 +21,9 @@ from forge.material_converter.character import PBR, UBER
 from forge.library_setup import BASE_ASSETS, G9_GEOMETRY, G9_UV
 from forge.material_converter.product import SkinCandidate
 from forge.pose_converter.converter import PoseConversionPreset
-from forge.product_workflow import ProductExportResult, ProductMetadata, ProductRequest, TaskOption, TaskOutcome
+from forge.product_workflow import (
+    PresetStatus, ProductAsset, ProductExportResult, ProductMetadata, ProductRequest, TaskOption, TaskOutcome,
+)
 from forge.settings import AppSettings, load_settings
 from forge.ui import app as launcher
 from forge.ui.main_window import MainWindow
@@ -52,6 +54,8 @@ def _wait_for_job(page, qapp) -> None:
 
 
 def _drop(window, path: Path) -> bool:
+    if not path.exists():
+        path.touch()
     mime = QMimeData()
     mime.setUrls([QUrl.fromLocalFile(str(path))])
     event = QDropEvent(
@@ -78,6 +82,8 @@ class FakeWorkflow:
         self.release_export = Event()
         self.release_export.set()
         self.fail_inspect = False
+        self.needs_uv = False
+        self.reviewed_shapes = False
 
     def inspect_product(self, source, *, libraries, progress, control=None):
         self.inspect_calls.append((source, libraries, get_ident()))
@@ -92,21 +98,41 @@ class FakeWorkflow:
             ),
             generation=self.generation,
             skin_choices=tuple(
-                SkinCandidate(path, path.stem, SimpleNamespace(shader=shader))
+                SkinCandidate(path, path.name, None if self.needs_uv else SimpleNamespace(shader=shader))
                 for path, shader in zip(self.choice_paths, (UBER, PBR))
             ),
             diagnostics=("One referenced asset was not included.",),
-            scan=SimpleNamespace(files=(1, 2, 3, 4)),
+            scan=SimpleNamespace(files=tuple(SimpleNamespace(content_path=path) for path in (
+                "People/Shape.duf", "People/Uber.duf", "People/PBR.duf", "Runtime/Map.png",
+            ))),
+            assets=(ProductAsset("data/Morphs/Head.dsf", "shape", label="Head", group="Figure dials"),
+                    ProductAsset("data/Morphs/Hidden.dsf", "shape", label="Hidden Dial",
+                                 group="Hidden controls and correctives"),
+                    ProductAsset("data/Fantasy/Wing/Morphs/WingSize.dsf", "shape", label="Wing Size",
+                                 group="Attachment shapes"),
+                    ProductAsset("People/Anatomy/Elven Wing.duf", "attachments", label="Elven Wing"),
+                    ProductAsset("People/Anatomy/Elven Tail.duf", "attachments", label="Elven Tail"),
+                    *((ProductAsset("People/Poses/Wave.duf", "poses"),) if self.poses else ()),
+                    ProductAsset("Uber.duf", "skin", surfaces=("Head", "Body")),
+                    ProductAsset("PBR.duf", "skin", surfaces=("Head", "Arms"))),
         )
 
     def task_options(self, inspection, *, mode, preset, skin, g9_library, uv, prepared_transfer=None):
         if mode == "repack":
             return (TaskOption("package", "Original product", 4, "Ready"),)
-        skin_status = "Needs a choice" if skin is None else "Needs attention" if g9_library is None else "Ready"
+        awaiting_uv = self.needs_uv and not uv
+        skin_status = "Needs a choice" if awaiting_uv else "Needs attention" if g9_library is None else "Ready"
+        shape_status = "Included with Skin & makeup" if self.reviewed_shapes and skin_status == "Ready" else "DAZ handoff"
+        shape_paths = ("data/Morphs/Head.dsf",) if shape_status == "Included with Skin & makeup" else ()
+        skin_presets = tuple(PresetStatus(candidate.label, skin_status) for candidate in inspection.skin_choices)
         return (
-            TaskOption("shape", "Shape", 1, "DAZ handoff", "Requires DAZ Studio"),
-            TaskOption("skin", "Skin & makeup", 2, skin_status),
-            TaskOption("poses", "Poses", int(self.poses), "Ready" if self.poses else "Not in product"),
+            TaskOption("shape", "Shapes", 3, shape_status, "Reviewed fit" if self.reviewed_shapes else "Requires DAZ Studio",
+                       included_paths=shape_paths),
+            TaskOption("skin", "Skin & makeup", 2, skin_status, can_export_pbr=True, requires_setup=awaiting_uv,
+                       presets=skin_presets),
+            TaskOption("poses", "Poses", int(self.poses), "Ready" if self.poses else "Not in product",
+                       included_paths=("People/Poses/Wave.duf",) if self.poses else ()),
+            TaskOption("attachments", "Attachments", 2, "Not included", "Separate meshes need Genesis 9 versions."),
             TaskOption("wardrobe", "Wardrobe", 1, "Copy only"),
             TaskOption("props", "Props", 0, "Not in product"),
             TaskOption("shaders", "Shaders", 1, "Not supported"),
@@ -116,11 +142,13 @@ class FakeWorkflow:
         return inspection.metadata.name if mode == "repack" else f"Mira ({preset.label})"
 
     def export_product(self, inspection, request, *, output_dir, g9_library, token_registry_path, progress,
-                       prepared_transfer=None):
+                       prepared_transfer=None, control=None):
         self.export_calls.append((request, output_dir, g9_library, token_registry_path, get_ident()))
         progress("Writing export")
         if not self.release_export.wait(timeout=3):
             raise RuntimeError("Test did not release export")
+        if control is not None:
+            control.check()
         folder = output_dir / request.metadata.name
         return ProductExportResult(
             folder, folder / "Review.json",
@@ -137,7 +165,8 @@ def test_product_default_drop_and_browse_clear_old_review(qapp, tmp_path, monkey
     )
     page = window.product_page
     assert window.tabs.currentWidget() is page
-    assert window.tabs.tabText(0) == "Product"
+    assert window.tabs.tabText(0) == "Full Product"
+    assert window.tabs.tabText(3) == "Character"
     assert page.editor.isHidden()
     assert not _drop(window, tmp_path / "Product.duf")
     assert _drop(window, tmp_path / "Product.DSX")
@@ -157,13 +186,15 @@ def test_product_default_drop_and_browse_clear_old_review(qapp, tmp_path, monkey
     assert page.image_edit.text() == str(tmp_path / "Product.png")
     assert page.generation_label.text() == "Source generation: G8"
     assert "not included" in page.diagnostics.text()
-    assert page.task_checks["package"].isChecked()
+    assert page.inventory.categories["package"].text(1) == "Included"
+    assert page.inventory.categories["package"].child(0).text(1) == "Included"
     assert page.export_button.isEnabled()
 
     page.mode_combo.setCurrentIndex(1)
     assert "separate install identities" in page.identity_label.text()
     assert page.pose_target.isHidden()
-    assert page.task_status["skin"].text() == "Needs a choice"
+    assert page.inventory.categories["skin"].text(1) == "Needs attention"
+    assert page._request().skin is None
     assert not page.export_button.isEnabled()
 
     page.name_edit.setText("Mira Custom")
@@ -175,6 +206,7 @@ def test_product_default_drop_and_browse_clear_old_review(qapp, tmp_path, monkey
     assert page.vendor_edit.text() == "Custom Vendor"
 
     service.fail_inspect = True
+    (tmp_path / "Other.dsx").touch()
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(tmp_path / "Other.dsx"), ""))
     page.browse_button.click()
     _wait_for_job(page, qapp)
@@ -196,7 +228,7 @@ def test_launcher_shows_product_first_and_draws_the_settings_icon(qapp, tmp_path
         assert window.product_page.isVisible()
         assert not window.dim_packager_page.isVisible()
         assert not window.windowIcon().pixmap(QSize(32, 32)).isNull()
-        icon = window.tabs.tabIcon(window.tabs.indexOf(window.settings_page)).pixmap(QSize(18, 18)).toImage()
+        icon = window.settings_button.icon().pixmap(QSize(18, 18)).toImage()
         assert not icon.isNull()
         assert any(icon.pixelColor(x, y).alpha() for x in range(icon.width()) for y in range(icon.height()))
         return 0
@@ -276,8 +308,9 @@ def test_product_counter_stop_and_following_zip_drop(qapp, tmp_path):
     window.close()
 
 
-def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, monkeypatch):
+def test_full_product_exports_all_ready_tasks_and_close_waits(qapp, tmp_path, monkeypatch):
     service = FakeWorkflow(tmp_path)
+    service.reviewed_shapes = True
     g9, output = tmp_path / "G9", tmp_path / "Output"
     for relative in (G9_GEOMETRY, G9_UV):
         asset = g9 / relative
@@ -289,6 +322,7 @@ def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, 
         app_settings=AppSettings(content_libraries=(str(g9),), default_output_folder=str(output)),
     )
     page = window.product_page
+    (tmp_path / "Mira.dsx").touch()
     page.set_source(tmp_path / "Mira.dsx")
     _wait_for_job(page, qapp)
     page.mode_combo.setCurrentIndex(1)
@@ -296,28 +330,45 @@ def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, 
     assert page.pose_target.isHidden()
     assert "Target: Genesis 9" in page.generation_label.text()
     assert page.pose_target.count() == 1
-    assert not page.task_checks["shape"].isEnabled()
-    assert not page.task_checks["wardrobe"].isEnabled()
-    assert page.task_status["wardrobe"].text() == "Copy only"
-    assert not page.task_checks["skin"].isChecked()
-    assert page.task_checks["poses"].isChecked()
-
-    page.task_checks["poses"].click()
-    assert not page.export_button.isEnabled()
-    page.skin_combo.setCurrentIndex(page.skin_combo.findData(service.choice_paths[0]))
-    assert page.task_checks["skin"].isChecked()
+    shape = page.inventory.categories["shape"]
+    skin = page.inventory.categories["skin"]
+    assert page.inventory.headerItem().text(1) == "Export notes"
+    assert shape.text(1) == "Included: reviewed shapes and presets"
+    assert shape.child(0).text(0) == "Head"
+    assert shape.child(0).text(1) == "Included"
+    other = shape.child(1)
+    assert other.text(0) == "Other shape files (2)"
+    assert other.child(1).text(0) == "Hidden controls and correctives (1)"
+    assert other.child(0).child(0).text(1) == "Not included: separate attachment mesh"
+    attachments = page.inventory.categories["attachments"]
+    assert [attachments.child(i).text(0) for i in range(attachments.childCount())] == ["Elven Wing", "Elven Tail"]
+    assert attachments.child(1).text(1) == "Not included: separate attachment mesh"
+    page.inventory.setCurrentItem(attachments.child(1))
+    assert page.task_detail.text() == "Not included: separate attachment mesh"
+    assert page.inventory.categories["wardrobe"].text(1) == "Not converted; available in Repack as-is"
+    assert [skin.child(i).text(0) for i in range(skin.childCount())] == ["Head", "Body", "Arms", "Full skin presets (2)"]
+    assert skin.child(0).text(1) == "Included"
+    full_skins = skin.child(3)
+    assert [full_skins.child(i).text(0) for i in range(full_skins.childCount())] == ["Uber", "PBR"]
+    assert all(full_skins.child(i).text(1) == "Included" for i in range(full_skins.childCount()))
+    assert page.inventory.categories["poses"].child(0).text(1) == "Included"
+    full_skins.setExpanded(True)
+    page.inventory.setCurrentItem(full_skins.child(0))
+    assert page.export_button.isEnabled()
+    assert page._request().skin is None
+    assert page._request().tasks == ("skin", "poses")
     assert not page.include_pbr.isHidden()
     page.include_pbr.setChecked(True)
-    page.skin_combo.setCurrentIndex(page.skin_combo.findData(service.choice_paths[1]))
-    assert page.include_pbr.isHidden()
-    assert not page.include_pbr.isChecked()
-    page.skin_combo.setCurrentIndex(page.skin_combo.findData(service.choice_paths[0]))
-    page.include_pbr.setChecked(True)
+    assert not page.max_texture_quality.isHidden()
+    assert not page.max_texture_quality.isChecked()
+    page.max_texture_quality.setChecked(True)
+    page._refresh_tasks()
+    assert page.inventory.categories["skin"].child(3).isExpanded()
     page.name_edit.setText("Mira Custom")
     page.mode_combo.setCurrentIndex(0)
     page.mode_combo.setCurrentIndex(1)
     assert page.name_edit.text() == "Mira Custom"
-    assert not page.task_checks["poses"].isChecked()
+    assert page._request().tasks == ("skin", "poses")
     page.store_edit.setText("Custom Store")
     page.vendor_edit.setText("Custom Vendor")
     image = tmp_path / "Custom.jpg"
@@ -333,7 +384,7 @@ def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, 
         page.export_button.click()
         assert page.is_running()
         assert not page.browse_button.isEnabled()
-        assert not window.tabs.isTabEnabled(window.tabs.indexOf(window.settings_page))
+        assert not window.settings_button.isEnabled()
         assert not _drop(window, tmp_path / "Another.dsx")
         close = QCloseEvent()
         window.closeEvent(close)
@@ -345,23 +396,50 @@ def test_only_selected_ready_tasks_are_exported_and_close_waits(qapp, tmp_path, 
     request, destination, base, registry, thread = service.export_calls[0]
     assert thread != get_ident()
     assert (destination, base, registry) == (output, g9, tmp_path / "tokens.json")
-    assert request.tasks == ("skin",)
+    assert request.tasks == ("skin", "poses")
     assert request.preset is PoseConversionPreset.G8_TO_G9
-    assert request.skin == service.choice_paths[0]
+    assert request.skin is None
     assert request.include_pbr
+    assert request.max_texture_quality
     assert request.metadata == ProductMetadata(
         "Mira Custom", "Custom Store", "Custom Vendor", ("A, Sr.", "B"), "42", "original-guid", image=str(image),
     )
-    assert window.tabs.isTabEnabled(window.tabs.indexOf(window.settings_page))
+    assert window.settings_button.isEnabled()
     assert "Skin & makeup: Converted" in page.result_text.text()
     page.open_output_button.click()
     page.open_report_button.click()
     assert opened == [output / "Mira Custom", output / "Mira Custom" / "Review.json"]
 
 
+def test_full_product_waits_for_required_uv_instead_of_exporting_poses_only(qapp, tmp_path):
+    service = FakeWorkflow(tmp_path)
+    service.needs_uv = True
+    g9 = tmp_path / "G9"
+    for relative in (G9_GEOMETRY, G9_UV):
+        asset = g9 / relative
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        asset.touch()
+    window = _window(tmp_path, product_workflow=service,
+                     app_settings=AppSettings(content_libraries=(str(g9),), default_output_folder=str(tmp_path / "Out")))
+    assert _drop(window, tmp_path / "Product.dsx")
+    page = window.product_page
+    _wait_for_job(page, qapp)
+    page.mode_combo.setCurrentIndex(page.mode_combo.findData("convert"))
+    assert page.inventory.categories["poses"].text(1) == "Ready"
+    assert page.inventory.categories["skin"].text(1) == "Needs a choice"
+    assert not page.uv_combo.isHidden()
+    assert not page.export_button.isEnabled()
+    page.uv_combo.setCurrentIndex(page.uv_combo.findData("Base 8.1 Female"))
+    assert page.export_button.isEnabled()
+    assert page._request().tasks == ("skin", "poses")
+    assert page._request().uv == "Base 8.1 Female"
+    window.close()
+
+
 def test_settings_routes_separate_roles_and_g9_pose_targets(qapp, tmp_path, monkeypatch):
     service = FakeWorkflow(tmp_path, generation="G9")
     path = tmp_path / "Mira.dsx"
+    path.touch()
     window = _window(tmp_path, product_workflow=service)
     page = window.product_page
     dialog = window.create_settings_page()
@@ -373,16 +451,15 @@ def test_settings_routes_separate_roles_and_g9_pose_targets(qapp, tmp_path, monk
     assert dialog.content_libraries_list.count() == 3
     dialog.content_libraries_list.setCurrentRow(2)
     dialog.remove_content_library_button.click()
-    dialog.default_daz_library_edit.setText(str(tmp_path / "Clean"))
     dialog.default_output_folder_edit.setText(str(tmp_path / "Default Export"))
     window.save_settings_from_page(dialog)
 
     settings = load_settings(tmp_path / "settings.json")
     assert settings == window.app_settings
     assert settings.content_libraries == tuple(map(str, roots[:2]))
-    assert settings.default_daz_library == str(tmp_path / "Clean")
     assert window._analysis_library_roots() == roots[:2]
-    assert page.output_edit.text() == settings.default_output_folder
+    assert page.destination.path() == Path(settings.default_output_folder)
+    assert not page.output_edit.text()
 
     page.set_source(path)
     _wait_for_job(page, qapp)
@@ -406,19 +483,51 @@ def test_settings_routes_separate_roles_and_g9_pose_targets(qapp, tmp_path, monk
     assert service.inspect_calls[-1][1] == (roots[1],)
 
 
+def test_full_product_cancel_locks_tabs_until_the_worker_stops(qapp, tmp_path):
+    service = FakeWorkflow(tmp_path, poses=False)
+    window = _window(tmp_path, product_workflow=service)
+    window.show()
+    page = window.product_page
+    assert _drop(window, tmp_path / "Mira.dsx")
+    _wait_for_job(page, qapp)
+    service.release_export.clear()
+    try:
+        page.export_button.click()
+        assert page.is_running() and page.cancel_export_button.isVisible()
+        assert window.tabs.isTabEnabled(0)
+        assert all(not window.tabs.isTabEnabled(index) for index in range(1, window.tabs.count()))
+        tab_bar = window.tabs.tabBar()
+        QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(3).center())
+        assert window.tabs.currentWidget() is page
+        window.open_settings()
+        assert window.shell.currentWidget() is window.tabs
+        page.cancel_export_button.click()
+        assert page.status.text() == "Cancelling export..."
+        assert not page.cancel_export_button.isEnabled()
+        assert not window.tabs.isTabEnabled(3)
+    finally:
+        service.release_export.set()
+        _wait_for_job(page, qapp)
+    assert page.status.text() == "Export cancelled. No new files were published."
+    assert page.inspection is not None and page.export_button.isEnabled()
+    assert page.cancel_export_button.isHidden()
+    assert all(window.tabs.isTabEnabled(index) for index in range(window.tabs.count()))
+    assert window.settings_button.isEnabled()
+    window.close()
+
+
 def test_check_setup_uses_unsaved_library_choices(qapp, tmp_path):
     window = _window(tmp_path, product_workflow=FakeWorkflow(tmp_path))
     window.show()
     tab_count = window.tabs.count()
-    index = window.tabs.indexOf(window.settings_page)
-    tab_bar = window.tabs.tabBar()
-    QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(index).center())
+    QTest.mouseClick(window.settings_button, Qt.MouseButton.LeftButton)
     dialog = window.settings_page
-    assert window.tabs.currentWidget() is dialog
-    assert window.tabs.tabText(index) == ""
-    window.tabs.setCurrentWidget(window.product_page)
-    QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(index).center())
-    assert window.tabs.currentWidget() is dialog
+    assert dialog.isVisible()
+    assert window.tabs.indexOf(dialog) == -1
+    window.back_button.click()
+    assert window.product_page.isVisible()
+    window.settings_button.click()
+    assert dialog.isVisible()
     assert window.tabs.count() == tab_count
     root = tmp_path / "New Library"
     geometry = root / G9_GEOMETRY
@@ -585,6 +694,7 @@ def test_product_export_stays_visible_when_review_notes_expand(qapp, tmp_path):
     window = _window(tmp_path, product_workflow=LongNotes(tmp_path))
     window.show()
     page = window.product_page
+    (tmp_path / "Mira.dsx").touch()
     page.set_source(tmp_path / "Mira.dsx")
     _wait_for_job(page, qapp)
     assert page.diagnostics.isHidden()

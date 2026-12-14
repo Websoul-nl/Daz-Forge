@@ -2,14 +2,19 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from random import Random
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 import pytest
 
+from forge import product_workflow
 from forge.analyzer.gather import gather_dsx
 from forge.analyzer.scan_progress import ScanControl
+from forge.analyzer.source import scan_source
 from forge.analyzer.support import parse_support_metadata
+from forge.packager import dim
 from forge.product_workflow import ProductRequest, export_product, inspect_product, suggest_output_name, task_options
 from forge.pose_converter.converter import PoseConversionPreset
 from forge.product_tokens import record_product_token_build, source_identity_from_path
@@ -72,6 +77,70 @@ def _output_support(zip_path):
     with ZipFile(zip_path) as archive:
         name, = (name for name in archive.namelist() if name.startswith("Content/Runtime/Support/") and name.endswith(".dsx"))
         return parse_support_metadata(archive.read(name)), archive.namelist()
+
+
+def test_inventory_uses_authored_shape_labels_and_material_surface_groups():
+    base = product_workflow.FIGURE_PROFILES["g81f"].geometry.as_posix()
+    morph = {"modifier_library": [{"id": "Opaque ID", "parent": f"/{base}#geometry",
+                                   "channel": {"label": "Ears"}, "morph": {"vertex_count": 16556}}]}
+    shape = product_workflow._describe_asset("data/Artist/Morphs/internal.dsf", morph, "")
+    assert (shape.label, shape.group) == ("Ears", "Figure dials")
+    morph["modifier_library"][0]["channel"]["visible"] = False
+    assert product_workflow._describe_asset(shape.path, morph, "").group == "Hidden controls and correctives"
+    morph["modifier_library"][0]["parent"] = "/data/Artist/Wings/wing.dsf#geometry"
+    assert product_workflow._describe_asset(shape.path, morph, "").group == "Attachment shapes"
+    attachment = product_workflow._describe_asset("People/Artist/OnlyAName.duf", {
+        "asset_info": {"type": "wearable"},
+    }, "follower/attachment/upper-body")
+    assert attachment.category == "attachments"
+    assert product_workflow._describe_asset("People/Anatomy/Fitted.duf", {
+        "asset_info": {"type": "wearable"},
+    }, "").category == "attachments"
+    material = product_workflow._describe_asset("People/Makeup.duf", {
+        "asset_info": {"type": "preset_material"},
+        "scene": {"materials": [{"groups": ["Head", "Body"]}, {"groups": ["Head", "Eyes"]}]},
+    }, "")
+    assert material.surfaces == ("Head", "Body", "Eyes")
+
+
+def test_full_product_marks_partial_skin_batch_as_needing_uv(monkeypatch):
+    ready = product_workflow._SkinPlan(SimpleNamespace(label="Skin 1.duf"), SimpleNamespace(shader=product_workflow.UBER))
+    pending = product_workflow._SkinPlan(SimpleNamespace(label="Skin 2.duf"), reason="Confirm UV", needs_uv=True)
+    inspection = SimpleNamespace(assets=(), skin_choices=(ready.candidate, pending.candidate),
+                                 scan=SimpleNamespace(source_kind="dsx"))
+    monkeypatch.setattr(product_workflow, "_skin_plans", lambda *_: (ready, pending))
+    option = _options(inspection, "convert")["skin"]
+    assert option.ready and option.requires_setup
+    assert option.description.startswith("1 of 2 full skins ready")
+    assert [preset.status for preset in option.presets] == ["Ready", "Needs UV"]
+
+
+def test_full_product_publishes_all_skin_parts_in_the_export_folder(tmp_path, monkeypatch):
+    _, manifest = _mixed(tmp_path)
+    inspection = inspect_product(manifest)
+    request = ProductRequest("convert", replace(inspection.metadata, name="Split Skin"), ("skin",))
+    monkeypatch.setattr(dim, "DIM_MAX_ARCHIVE_BYTES", 14_000)
+    monkeypatch.setattr(product_workflow, "task_options", lambda *a, **kw: (
+        product_workflow.TaskOption("skin", "Skin & makeup", 1, "Ready"),
+    ))
+
+    def package_skin(_, __, metadata, target, *args, **kwargs):
+        stage = tmp_path / "Skin"
+        random = Random(87)
+        for index in range(4):
+            path = stage / f"Runtime/Textures/Skin/Map{index}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(random.randbytes(4096))
+        package = dim.build_dim_package(scan_source(stage), {"product": metadata}, target)
+        return package, {"presets": [], "review": []}
+
+    monkeypatch.setattr(product_workflow, "_converted_material_package", package_skin)
+    exported = export_product(inspection, request, output_dir=tmp_path / "Exports")
+    outcome, = exported.outcomes
+    assert len(outcome.files) == 2
+    assert all(path.parent == exported.folder and path.is_file() for path in outcome.files)
+    assert "install every part" in outcome.message
+    assert json.loads(exported.report.read_bytes())["tasks"][0]["files"] == [path.name for path in outcome.files]
 
 
 def test_convert_selected_pose_with_original_metadata_while_other_categories_need_attention(tmp_path):

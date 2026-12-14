@@ -21,7 +21,11 @@ def test_install_discovery_finds_primary_and_named_instances_in_dim_install(tmp_
     app = tmp_path / "Apps/DAZStudio6 Public Build"
     app.mkdir(parents=True)
     (app / "DAZStudio.exe").touch()
-    for name in ("Studio6 Public Build [Test]", "Studio6 Public Build [ForgeSetup_1234]", "Studio6"):
+    for name in (
+        "Studio6 Public Build [Test]", "Studio6 Public Build [ForgeSetup_1234]",
+        "Studio6 Public Build [ForgeFemaleAE]", "Studio6 Public Build [ForgeFemaleAE_1234]",
+        "Studio6 Public Build [ForgeHeadWear_1234]", "Studio6 Public Build [forgeheadwear_5678]", "Studio6",
+    ):
         (home / name).mkdir(parents=True)
     (home / "dzInstall.ini").write_text(f"[ApplicationPath]\ndzStudio6InstallDir-64={app.as_posix()}\n")
     monkeypatch.setenv("APPDATA", str(tmp_path))

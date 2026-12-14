@@ -45,6 +45,8 @@ class AppSettings:
     content_libraries: tuple[str, ...] = ()
     daz_connection: DazConnection | None = None
     prepared_uv_size: int = 2048
+    setup_wizard_completed: bool = False
+    suppress_setup_wizard: bool = False
 
     @property
     def effective_libraries(self) -> tuple[str, ...]:
@@ -85,6 +87,8 @@ class AppSettings:
             content_libraries=merge_libraries(library_paths),
             daz_connection=DazConnection.from_dict(raw.get("daz_connection")),
             prepared_uv_size=size if type(size) is int and size in (2048, 4096) else defaults.prepared_uv_size,
+            setup_wizard_completed=raw.get("setup_wizard_completed") is True,
+            suppress_setup_wizard=raw.get("suppress_setup_wizard") is True,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -104,6 +108,8 @@ class AppSettings:
             "ollama_base_url": self.ollama_base_url,
             "preserve_staging": self.preserve_staging,
             "prepared_uv_size": self.prepared_uv_size,
+            "setup_wizard_completed": self.setup_wizard_completed,
+            "suppress_setup_wizard": self.suppress_setup_wizard,
         }
         if self.daz_connection:
             raw["daz_connection"] = asdict(self.daz_connection)

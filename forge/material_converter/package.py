@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import partial as bind_args
 import hashlib
 import os
 from pathlib import Path
@@ -24,10 +25,11 @@ from urllib.parse import unquote
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+from forge.cancellation import copy_checked, no_cancel
 from forge.material_converter.g9_presets import G9_MALE_ANATOMY, G9_UNCIRCUMCISED_CONTROL, G9_UNCIRCUMCISED_MORPH
 from forge.material_converter.pbr_presets import read_dson
 from forge.material_converter.skin_detail import NATIVE_DETAIL_DEPENDENCIES
-from forge.packager.dim import _manifest_xml, _supplement_xml, _support_script, _support_xml
+from forge.packager.dim import DIM_ARCHIVE_COMMENT, _manifest_xml, _supplement_xml, _support_script, _support_xml
 from forge.packager.identity import DimPackageIdentity, dim_package_identity
 
 
@@ -296,11 +298,12 @@ def build_material_package(
     *,
     extra_relative_files: Iterable[str] = (),
     product_name: str,
+    check_cancel=no_cancel,
 ) -> MaterialPackageResult:
     """Build a private Content/ ZIP for manual installation, not DIM."""
     return _build_material_package(
         content_root, product_relative_folder, output_zip,
-        extra_relative_files=extra_relative_files, product_name=product_name,
+        extra_relative_files=extra_relative_files, product_name=product_name, check_cancel=check_cancel,
     )
 
 
@@ -340,6 +343,7 @@ def _build_material_package(
     identity: DimPackageIdentity | None = None,
     contract: dict | None = None,
     image: tuple[str, bytes] | None = None,
+    check_cancel=no_cancel,
 ) -> MaterialPackageResult:
     """Build and verify a streamed Content/ ZIP without source writes.
 
@@ -354,6 +358,9 @@ def _build_material_package(
     A failed build removes only the partial file created by this invocation.
     DSA scripts/icons are opaque payloads, not parsed for dynamic dependencies.
     """
+    check_cancel()
+    copy_payload = (bind_args(shutil.copyfileobj, length=_CHUNK) if check_cancel is no_cancel else
+                    bind_args(copy_checked, check_cancel=check_cancel, chunk_size=_CHUNK))
     root = Path(content_root).resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(root)
@@ -380,6 +387,7 @@ def _build_material_package(
 
     products: set[str] = set()
     for directory, directories, files in os.walk(folder, followlinks=False, onerror=_walk_error):
+        check_cancel()
         for name in directories:
             relative = (Path(directory) / name).relative_to(root).as_posix()
             _source_path(root, _relative_path(relative), directory=True)
@@ -407,6 +415,7 @@ def _build_material_package(
     resources: set[str] = set()
     dependencies: set[str] = set()
     for relative in sorted(products | extras):
+        check_cancel()
         path = add(relative)
         if path.suffix.casefold() in _DSON_SUFFIXES:
             maps, refs = _references(read_dson(path))
@@ -446,6 +455,8 @@ def _build_material_package(
     with partial.open("x+b") as stream:
         try:
             with ZipFile(stream, "w", ZIP_DEFLATED, allowZip64=True) as archive:
+                if identity is not None:
+                    archive.comment = DIM_ARCHIVE_COMMENT
                 archive.writestr("Manifest.dsx", _manifest_xml(global_id, installed))
                 archive.writestr("Supplement.dsx", _supplement_xml(product_name))
                 for relative, (path, fingerprint) in sorted(files.items()):
@@ -455,7 +466,7 @@ def _build_material_package(
                     member.file_size = fingerprint[2]
                     member.compress_type = ZIP_DEFLATED
                     with path.open("rb") as source, archive.open(member, "w") as target:
-                        shutil.copyfileobj(source, target, length=_CHUNK)
+                        copy_payload(source, target)
                     check_source(relative, path, fingerprint)
                 for relative, payload in sorted(support.items()):
                     archive.writestr("Content/" + relative, payload)
@@ -466,6 +477,7 @@ def _build_material_package(
             partial.unlink()
             raise
     try:
+        check_cancel()
         if identity:
             _verify_archive(partial, installed, product_name, global_id=global_id, support=support)
         else:
@@ -473,11 +485,14 @@ def _build_material_package(
         digest = hashlib.sha256()
         with partial.open("rb") as stream:
             while chunk := stream.read(_CHUNK):
+                check_cancel()
                 digest.update(chunk)
         zip_bytes = partial.stat().st_size
         for relative, (path, fingerprint) in files.items():
+            check_cancel()
             check_source(relative, path, fingerprint)
         # Unlike replace()/POSIX rename(), link() cannot overwrite a raced output.
+        check_cancel()
         os.link(partial, output)
     finally:
         partial.unlink()

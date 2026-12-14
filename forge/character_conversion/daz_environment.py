@@ -96,6 +96,11 @@ def custom_daz_profile(value: str) -> DazProfile:
     return DazProfile(str(path.resolve()), ".", "Custom DAZ Studio", custom=True)
 
 
+def is_temporary_forge_profile(settings_source: str) -> bool:
+    _, bracket, name = settings_source.partition("[")
+    return bool(bracket and name.casefold().startswith(("forgesetup_", "forgefemaleae", "forgeheadwear_")))
+
+
 def daz_profiles() -> tuple[DazProfile, ...]:
     roaming = os.environ.get("APPDATA")
     profiles = []
@@ -109,7 +114,7 @@ def daz_profiles() -> tuple[DazProfile, ...]:
             for entry in sorted((Path(roaming) / "DAZ 3D").glob(f"{folder} [[]*]")):
                 name = entry.name.removeprefix(folder + " ")
                 if (entry.is_dir() and re.fullmatch(r"\[[A-Za-z0-9_-]+\]", name)
-                        and not name.startswith(("[ForgeSetup_", "[ForgeFemaleAE"))):
+                        and not is_temporary_forge_profile(name)):
                     profiles.append(DazProfile(str(path), release.replace(" ", "") + name, f"{label} {name}"))
     return tuple(profiles)
 

@@ -1,11 +1,12 @@
 """Forge's deterministic G8/G8.1 material conversion entry points."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import shutil
 import tempfile
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
@@ -13,6 +14,8 @@ from urllib.parse import unquote
 import numpy as np
 from PySide6.QtGui import QImageReader
 
+from forge.cancellation import no_cancel
+from forge.character_conversion.wearable_transfer import discover_head_wearables, wearable_target
 from forge.character_conversion.prepare import (
     ANATOMY_JOIN_RECIPE, FEMALE_ANATOMY_JOIN_RECIPE, FEMALE_ON_MALE_PART, FEMALE_ON_MALE_RECIPE,
     MALE_GRAFT_MAPPING,
@@ -21,7 +24,7 @@ from forge.library_setup import ANATOMICAL_ASSETS, G81_FEMALE_AE_FOR_MALE, G9_GE
 
 from .atlas import (
     TransferGrid, opaque_color_coverage, project, read_pixels, read_transfer, sample, texel_centers,
-    write_base_color_jpeg, write_pixels,
+    write_color_jpeg, write_pixels,
 )
 from .eye_lookup import pad_eye_roles
 from .female_folds import blend_female_folds, prepare_female_folds
@@ -30,7 +33,7 @@ from .g9_presets import G9_FEMALE_ANATOMY, G9_FIGURE, G9_MALE_ANATOMY, bind_g9_m
 from .graft_joins import (
     INTERNAL_CHANNELS, blend_fitted_join, match_internal_join, prepare_fitted_join, prepare_internal_join,
 )
-from .iray_optics import bake_diffuse_split, diffuse_plan
+from .iray_optics import bake_diffuse_split, diffuse_plan, supports_baked_diffuse
 from .iray_translation import Transfer, audit_iray_skin_channels, translated_iray_skin_values
 from .layered_color import LIE_COLOR_SLOTS, LIE_PRESET_TYPE, as_native_lie_preset, rebase_color_stack
 from .naming import g9_character_name, g9_texture_filename
@@ -59,14 +62,17 @@ ATTACHMENTS = {
     "Mouth": (1007, "Genesis9Mouth", {"Mouth": "Mouth", "Teeth": "Teeth"}, ("diffuse", "Translucency Color")),
     "MouthCavity": (1001, G9_FIGURE, {"Mouth Cavity": "Mouth"}, ("diffuse", "Translucency Color")),
     "Lashes": (1008, "Genesis9Eyelashes", {"Eyelashes Upper": "Eyelashes", "Eyelashes Lower": "Eyelashes"},
-               ("Cutout Opacity",)),
+               ("diffuse", "Cutout Opacity")),
     "Tear": (1009, "Genesis9Tear", {"Tear": "Tear"}, ("Cutout Opacity",)),
 }
 VARIANT_SURFACES = {
-    "Eyes": {"Irises", "Pupils", "Sclera", "Cornea", "EyeMoisture"},
+    "Eyes": {"Irises", "Pupils", "Sclera", "Cornea", "EyeMoisture", "EyeSocket"},
+    "Mouth": {"Mouth", "Teeth"},
     "Lashes": {"Eyelashes"},
     "Tear": {"Tear"},
 }
+SKIN_DETAILS = ("Eyes", "Mouth", "MouthCavity")
+EYE_REGIONS = {"Pupils", "Irises", "Sclera"}
 ATTACHMENT_PREVIEWS = {
     "Eyes": ("Eyes", "EYES"),
     "Mouth": ("Mouth", "MOUTH"),
@@ -107,12 +113,21 @@ class SkinSource:
 
 
 @dataclass(frozen=True)
+class BatchSkinTextures:
+    """Encoded maps already published to this batch's private content tree."""
+
+    content: Path
+    maps: dict[tuple, tuple[str, tuple[int, int]]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ConversionResult:
     folder: Path
     archive: Path | None
     report: Path
     presets: tuple[str, ...]
     review_count: int
+    skin_maps: dict[tuple, tuple[str, tuple[int, int]]] = field(default_factory=dict, repr=False, compare=False)
 
 
 def _shader(surface):
@@ -490,23 +505,36 @@ def _blend_graft_layer(pixels, ids, layer, mix, inputs, *, color, allow_constant
 
 
 class _Export:
-    def __init__(self, source, document, preset, bundle, daz_library, content, title, source_roots=()):
+    def __init__(self, source, document, preset, bundle, daz_library, content, title, source_roots=(),
+                 *, preset_folders=(), texture_folder="", skin_label="", batch_textures=None, check_cancel=no_cancel,
+                 max_texture_quality=False):
         self.source, self.document, self.preset, self.bundle = source, document, preset, bundle
         self.skin = extract_surfaces(document, owner=source.owner)
         self.content, self.title = content, title
+        self.skin_label = skin_label
+        self.check_cancel = check_cancel
+        self.max_texture_quality = max_texture_quality
         self.libraries = tuple(dict.fromkeys((*source_roots, daz_library)))
         self.daz_library = daz_library
-        self.product = content / "People/Genesis 9/Materials/Daz Forge" / title
-        self.textures = content / "Runtime/Textures/DazForge" / title
+        self.product = (content / "People/Genesis 9/Materials/Daz Forge" / title).joinpath(*preset_folders)
+        self.textures = content / "Runtime/Textures/DazForge" / title / texture_folder
         self.product.mkdir(parents=True)
         self.textures.mkdir(parents=True)
         self.report = {
             "source": str(preset), "detected": asdict(source), "uv_transfer": str(bundle.manifest),
             "presets": [], "review": [], "dependencies": [], "texture_sizes": {},
+            "texture_encoding": "png8-lossless" if max_texture_quality else "jpeg90-color-png8-data",
+            "skin_texture_work": {"reused_maps": 0, "projections": 0, "pbr_diffuse_bakes": 0},
         }
         self.base = None
+        self.skin_details = {}
+        self.head_wearables = ()
+        self.include_head_wearables = True
+        self.alternate_transfers = None
         self.has_lip_bake = False
         self.saved_pixels = {}
+        self.batch_textures = batch_textures
+        self.skin_maps = {}
         self.image_sizes = {}
         self.overlay_maps = {}
         self.anatomy_maps = {}
@@ -533,9 +561,10 @@ class _Export:
         existing = contents()
         overlay_maps, anatomy_maps = self.overlay_maps.copy(), self.anatomy_maps.copy()
         report, saved = deepcopy(self.report), self.saved_pixels.copy()
+        skin_maps = self.skin_maps.copy()
         base, has_lip_bake = self.base, self.has_lip_bake
         try:
-            action(*args)
+            return action(*args)
         except _EXPORT_ERRORS as exc:
             for path in sorted(contents() - existing, key=lambda p: len(p.parts), reverse=True):
                 if path.is_dir() and not path.is_symlink():
@@ -543,6 +572,7 @@ class _Export:
                 else:
                     path.unlink()
             self.report, self.saved_pixels = report, saved
+            self.skin_maps = skin_maps
             self.base, self.has_lip_bake = base, has_lip_bake
             self.overlay_maps = overlay_maps
             self.anatomy_maps = anatomy_maps
@@ -583,8 +613,10 @@ class _Export:
             url = layer["url"]
         return self.path(url)
 
-    def put(self, route, zone, key, pixels, color, *, base_color_ids=None):
-        jpeg = color and base_color_ids is not None and opaque_color_coverage(pixels, base_color_ids)
+    def put(self, route, zone, key, pixels, color, *, coverage_ids=None):
+        self.check_cancel()
+        jpeg = (not self.max_texture_quality and color and coverage_ids is not None
+                and opaque_color_coverage(pixels, coverage_ids))
         digest = hashlib.blake2b(np.ascontiguousarray(pixels), digest_size=16).digest()
         identity = (zone, color, jpeg, pixels.shape, digest)
         if identity in self.saved_pixels:
@@ -604,13 +636,56 @@ class _Export:
         if path.exists():
             raise ValueError(f"Duplicate output map: {name}")
         if jpeg:
-            write_base_color_jpeg(path, pixels)
+            write_color_jpeg(path, pixels)
         else:
-            write_pixels(path, pixels, color)
+            write_pixels(path, pixels, color, bits=8)
         url = "/" + path.relative_to(self.content).as_posix()
         self.saved_pixels[identity] = url
         self.report["texture_sizes"][url] = [pixels.shape[1], pixels.shape[0]]
         return url
+
+    def output_texture(self, relative):
+        local = self.content / relative
+        if self.batch_textures is not None and not local.is_file():
+            return self.batch_textures.content / relative
+        return local
+
+    def _skin_map(self, recipe):
+        match = self.skin_maps.get(recipe)
+        if match is None and self.batch_textures is not None:
+            match = self.batch_textures.maps.get(recipe)
+        if match is not None:
+            url, size = match
+            self.report["texture_sizes"][url] = list(size)
+            self.report["skin_texture_work"]["reused_maps"] += 1
+            return url
+        return None
+
+    def _put_skin_map(self, recipe, route, zone, key, pixels, color, *, coverage_ids=None):
+        url = self.put(route, zone, key, pixels, color, coverage_ids=coverage_ids)
+        self.skin_maps[recipe] = url, (pixels.shape[1], pixels.shape[0])
+        return url
+
+    def _skin_projection_recipe(self, zone, key, inputs, color, size, mask_modes=None):
+        def revision(path):
+            stat = path.stat()
+            return path, stat.st_mtime_ns, stat.st_size
+
+        part = self.bundle.parts[zone]
+        atlas = revision(self.bundle.root / part["file"])
+        normal = revision(self.bundle.root / part["normal_transform"]) if key == "Normal Map" else None
+        donors = tuple((slot, revision(path) if path is not None else None,
+                        tuple(scale) if isinstance(scale, (list, tuple)) else scale)
+                       for slot, (path, scale) in sorted(inputs.items()))
+        # A shader route and its scalar bindings need not be the same to share pixels.
+        return (zone, key, atlas, part.get("labels", "source_id"), normal, size, color, donors, self.max_texture_quality,
+                None if mask_modes is None else tuple(sorted(mask_modes.items())))
+
+    def _project_skin(self, grid, inputs, color, size, *, mask_modes=None):
+        self.check_cancel()
+        uv, ids = grid.at_size(size)
+        self.report["skin_texture_work"]["projections"] += 1
+        return project(uv, ids, inputs, color=color, mask_modes=mask_modes), ids
 
     def map_size(self, paths, default, route, zone, key):
         sizes = []
@@ -627,10 +702,11 @@ class _Export:
         return min(requested, MAX_OUTPUT_SIZE)
 
     def emit(self, relative, doc, source=None, *, category, symbol="", description="", title=None):
+        self.check_cancel()
         path = self.product / relative
         maps, deps = _references(doc)
         for ref in maps:
-            if not (self.content / ref).is_file() and ref not in NATIVE_DETAIL_DEPENDENCIES:
+            if not self.output_texture(ref).is_file() and ref not in NATIVE_DETAIL_DEPENDENCIES:
                 raise ValueError(f"Missing exported texture: {ref}")
         dependencies = sorted(deps | (maps & NATIVE_DETAIL_DEPENDENCIES))
         self.report["dependencies"] = sorted(set(self.report["dependencies"]) | set(dependencies))
@@ -640,7 +716,9 @@ class _Export:
             file.write("\n")
         write_preset_icons(path, title or path.stem, category, accent="#a9d8d1", source_preset=source,
                            symbol=symbol, description=description, conversion=f"{self.source.generation} TO G9")
-        self.report["presets"].append(path.relative_to(self.content).as_posix())
+        relative = path.relative_to(self.content).as_posix()
+        self.report["presets"].append(relative)
+        self.report.setdefault("preset_categories", {})[relative] = category
 
     def asset(self, relative):
         return "/" + (self.product / relative).relative_to(self.content).as_posix()
@@ -662,7 +740,7 @@ class _Export:
             donors[i] = name, s
         return donors
 
-    def _project_channel(self, route, zone, key, primary, donors, grid, *, bake, rule=None):
+    def _channel_projection(self, route, zone, key, primary, donors, grid, *, bake, rule=None):
         primary_prop = primary.channels.get(key, {})
         color = _color(key, primary_prop)
         initial = primary_prop.get("value", [1, 1, 1] if color else 1)
@@ -675,7 +753,7 @@ class _Export:
         if not any(path for path, _ in inputs.values()) and not (
             rule or bake and any(v != initial for v in values)
         ):
-            return None, initial, None
+            return None, initial
         mixed = any(value != initial for value in values)
         if mixed and not bake:
             self.review(route, zone, "Regional slider values differ; kept the primary value.", key)
@@ -689,8 +767,68 @@ class _Export:
             inputs = {i: (path, 1) for i, (path, _) in inputs.items()}
             slider = initial
         size = self.map_size((path for path, _ in inputs.values()), min(max(grid.ids.shape), 2048), route, zone, key)
+        return (inputs, color, size), slider
+
+    def _project_channel(self, route, zone, key, primary, donors, grid, *, bake, rule=None):
+        projection, slider = self._channel_projection(route, zone, key, primary, donors, grid, bake=bake, rule=rule)
+        if projection is None:
+            return None, slider, None
+        inputs, color, size = projection
         uv, ids = grid.at_size(size)
         return project(uv, ids, inputs, color=color), slider, ids
+
+    def _regional_emission(self, zone, authored, donors, grid):
+        color_key, gain_key = "Emission Color", "Luminance"
+        def active(surface):
+            channels = surface.channels
+            return (any(channels.get(color_key, {}).get("value", (0, 0, 0)))
+                    and channels.get(gain_key, {}).get("value", 0) > 0)
+
+        emitters = {i: donor for i, (_, donor) in donors.items() if active(donor)}
+        if not emitters or (len(emitters) == len(donors) and active(authored) and all(
+            donor.channels.get(key, {}).get("value") == authored.channels.get(key, {}).get("value")
+            for donor in emitters.values() for key in (color_key, gain_key, "Luminance Units")
+        )):
+            return None
+
+        reference = authored if active(authored) else next(iter(emitters.values()))
+        controls = tuple(key for key in reference.channels
+                         if key.startswith("Emission ") or key.startswith("Luminance")
+                         or key in ("Two Sided Light", "Use Temperature"))
+        patch = {key: deepcopy(reference.channels[key]) for key in controls}
+        for prop in patch.values():
+            prop.pop("image", None)
+            prop.pop("image_modification", None)
+            prop["image_file"] = None
+        try:
+            if any(donor.channels.get(key, {}).get("value") != reference.channels[key].get("value")
+                   or has_texture(donor.channels.get(key, {}))
+                   for donor in emitters.values() for key in controls if key not in (color_key, gain_key)):
+                raise ValueError("The emitting regions use incompatible emission settings.")
+            peak = max(donor.channels[gain_key]["value"] for donor in emitters.values())
+            for key, color, neutral in ((color_key, True, [1, 1, 1]), (gain_key, False, peak)):
+                inputs = {}
+                for slot in donors:
+                    donor = emitters.get(slot)
+                    if donor is None:
+                        inputs[slot] = None, 0
+                    else:
+                        value = donor.channels[key]["value"]
+                        scale = _scale(value, True) if color else value / peak
+                        inputs[slot] = self.image(donor, key, color), scale
+                size = self.map_size((path for path, _ in inputs.values()),
+                                     min(max(grid.ids.shape), 2048), UBER, zone, key)
+                recipe = self._skin_projection_recipe(zone, key, inputs, color, size)
+                url = self._skin_map(recipe)
+                if url is None:
+                    pixels, _ = self._project_skin(grid, inputs, color, size)
+                    url = self._put_skin_map(recipe, UBER, zone, key, pixels, color)
+                patch[key].update(value=neutral, image_file=url)
+        except (ValueError, KeyError) as exc:
+            self.review(UBER, zone, f"Disabled mixed regional emission: {exc}", color_key)
+            patch[color_key].update(value=[0, 0, 0], image_file=None)
+            patch[gain_key]["image_file"] = None
+        return patch
 
     def _overlay_patches(self, zone, donors, grid, tag=""):
         colors, weights, modes = {}, {}, {}
@@ -719,12 +857,15 @@ class _Export:
             return self.overlay_maps[identity]
         size = self.map_size((p for p, _ in (*colors.values(), *weights.values())),
                              min(max(grid.ids.shape), 2048), UBER, zone, OVERLAY_COLOR)
-        uv, ids = grid.at_size(size)
         for key, inputs in ((OVERLAY_COLOR, colors), (OVERLAY_WEIGHT, weights)):
             color = key == OVERLAY_COLOR
-            pixels = project(uv, ids, inputs, color=color, mask_modes=None if color else modes)
-            disabled[key].update(image_file=self.put(UBER, zone, f"{tag}{key}", pixels, color),
-                                 value=[1, 1, 1] if color else 1)
+            mask_modes = None if color else modes
+            recipe = self._skin_projection_recipe(zone, key, inputs, color, size, mask_modes)
+            url = self._skin_map(recipe)
+            if url is None:
+                pixels, _ = self._project_skin(grid, inputs, color, size, mask_modes=mask_modes)
+                url = self._put_skin_map(recipe, UBER, zone, f"{tag}{key}", pixels, color)
+            disabled[key].update(image_file=url, value=[1, 1, 1] if color else 1)
         self.overlay_maps[identity] = disabled
         return disabled
 
@@ -746,6 +887,10 @@ class _Export:
         else:
             keys = {"diffuse", "Translucency Color", "Dual Lobe Specular Reflectivity"}
         maps, sliders = {}, {}
+        emission = self._regional_emission(zone, authored, donors, grid) if route == UBER else None
+        if emission is not None:
+            keys -= emission.keys()
+        base_projection = None
         base_pixels = None
         for key in sorted(keys):
             if (key == "Normal Map" and route != UBER) or key in ("Detail Normal Map", "Detail Specular Roughness Mult"):
@@ -758,24 +903,33 @@ class _Export:
                 continue
             try:
                 rule = pbr_rules.get(key)
-                pixels, value, ids = self._project_channel(
+                projection, value = self._channel_projection(
                     route, zone, key, authored, donors, grid, bake=preserved,
                     rule=rule.bake if rule else None,
                 )
-                if pixels is None:
+                if projection is None:
                     continue
+                inputs, color, size = projection
+                recipe = self._skin_projection_recipe(zone, key, inputs, color, size)
                 if key == LIP_ROUGHNESS and zone == "Head" and rule and rule.bake:
                     self.has_lip_bake = rule.bake.texels.get("Lips") not in (None, 1) and all(
                         scale == 1 for region, scale in rule.bake.texels.items() if region != "Lips"
                     )
-                if key == "Normal Map":
-                    if any(self.image(s, key, False) is None for _, s in donors.values()):
-                        raise ValueError("Some donor regions have no source normal; review the mixed normal binding")
-                    pixels = self.bundle.transform_normals(zone, pixels, ids, native_shape=grid.ids.shape)
+                if key == "Normal Map" and any(self.image(s, key, False) is None for _, s in donors.values()):
+                    raise ValueError("Some donor regions have no source normal; review the mixed normal binding")
+                url = self._skin_map(recipe)
+                pixels = None
+                if url is None:
+                    pixels, ids = self._project_skin(grid, *projection)
+                    if key == "Normal Map":
+                        pixels = self.bundle.transform_normals(zone, pixels, ids, native_shape=grid.ids.shape)
+                    # Preserve black emissive texels exactly, including at the edges of UV regions.
+                    url = self._put_skin_map(recipe, route, zone, key, pixels, color,
+                                             coverage_ids=ids if key not in {"Normal Map", "Emission Color"} else None)
                 if key == "diffuse" and route == PBR and not preserved:
+                    base_projection = recipe, projection
                     base_pixels = pixels
-                maps[key] = self.put(route, zone, key, pixels, _color(key, authored.channels.get(key, {})),
-                                     base_color_ids=ids if key == "diffuse" else None)
+                maps[key] = url
                 sliders[key] = value
             except ValueError as exc:
                 self.review(route, zone, str(exc), key)
@@ -786,6 +940,9 @@ class _Export:
                                      omit_maps=frozenset(mapped - maps.keys()))
             for key, url in maps.items():
                 result.channels[key].update(value=sliders[key], image_file=url)
+            if emission is not None:
+                for key, patch in emission.items():
+                    result.channels.setdefault(key, {}).update(patch)
             if any(s.channels.keys() & OVERLAY_CHANNELS for _, s in donors.values()):
                 try:
                     patches = self._overlay_patches(zone, donors, grid)
@@ -815,14 +972,29 @@ class _Export:
             result.channels[key].update(image_file=url, default_image_gamma=0 if _color(key, result.channels[key]) else 1)
         plan = diffuse_plan(authored)
         pair = None
-        if base_pixels is not None and plan and plan.mode in (1, 2) and all(diffuse_plan(s) == plan for _, s in donors.values()):
-            alpha = base_pixels[..., 3:4]
-            rgb = np.divide(base_pixels[..., :3], alpha, out=np.zeros_like(base_pixels[..., :3]), where=alpha > 0)
-            diffuse, weight = bake_diffuse_split(plan, np.clip(rgb, 0, 1))
-            c = self.put(route, zone, "SplitColor", np.concatenate((diffuse*alpha, alpha), -1), True)
-            w = base_pixels.copy()
-            w[..., :3], w[..., 3] = weight[..., None], 1
-            pair = c, self.put(route, zone, "SplitWeight", w, False)
+        if (base_projection is not None and plan and plan.mode in (1, 2) and supports_baked_diffuse(result)
+                and all(diffuse_plan(s) == plan for _, s in donors.values())):
+            recipe, projection = base_projection
+            color_recipe = recipe, plan.base_tint, plan.reflectance_tint, "SplitColor"
+            weight_recipe = recipe, plan, "SplitWeight"
+            c, w = self._skin_map(color_recipe), self._skin_map(weight_recipe)
+            if c is None or w is None:
+                # The split needs the original linear pixels, not a decoded JPEG/PNG.
+                if base_pixels is None:
+                    base_pixels, _ = self._project_skin(grid, *projection)
+                alpha = base_pixels[..., 3:4]
+                rgb = np.divide(base_pixels[..., :3], alpha, out=np.zeros_like(base_pixels[..., :3]), where=alpha > 0)
+                self.report["skin_texture_work"]["pbr_diffuse_bakes"] += 1
+                diffuse, weight = bake_diffuse_split(plan, np.clip(rgb, 0, 1), color=c is None, weight=w is None)
+                if c is None:
+                    c = self._put_skin_map(color_recipe, route, zone, "SplitColor",
+                                           np.concatenate((diffuse*alpha, alpha), -1), True,
+                                           coverage_ids=grid.at_size(projection[2])[1])
+                if w is None:
+                    data = base_pixels.copy()
+                    data[..., :3], data[..., 3] = weight[..., None], 1
+                    w = self._put_skin_map(weight_recipe, route, zone, "SplitWeight", data, False)
+            pair = c, w
         for key, patch in translated_iray_skin_values(authored, result, baked_pair=pair).items():
             result.channels[key].update(patch)
         for key, rule in audit_iray_skin_channels(authored, result, baked_pair=pair).items():
@@ -836,6 +1008,7 @@ class _Export:
             schema = extract_surfaces(read_dson(self.daz_library / SHADER_FILE))["PBRSkin"]
         target = {}
         for zone in TILES:
+            self.check_cancel()
             primary = "Face" if zone == "Head" else "Torso" if zone == "Body" and self.source.generation == "G8" else zone
             if zone not in self.bundle.parts or primary not in self.skin or _shader(self.skin[primary]) != self.source.shader:
                 self.review(route, zone, "No verified adapter or matching authored shader; keep the loaded G9 material.")
@@ -844,7 +1017,8 @@ class _Export:
             progress(f"Converting {route}: {zone}")
             donors = self._skin_donors(zone, names, primary)
             target[zone] = self._surface(route, zone, primary, donors, TransferGrid(uv, ids), schema)
-        name = f"01 Skin - {route}.duf"
+        label = f"{self.skin_label} - " if self.skin_label else ""
+        name = f"01 Skin - {label}{route}.duf"
         asset = self.asset(name)
         if body := target.get("Body"):
             for zone in ("Head", "Arms", "Legs"):
@@ -857,15 +1031,20 @@ class _Export:
                                       skin_profile="feminine" if self.source.uv.endswith("Female") else "masculine")
         else:
             doc = build_g9_iray_uber_preset(target, asset_id=asset)
-        if self.source.hierarchical:
-            doc = bind_g9_material_hierarchy({G9_FIGURE: doc}, asset_id=asset)
+        hierarchy = self.source.hierarchical or bool(self.skin_details)
+        if hierarchy:
+            parts = {ATTACHMENTS[part][1]: self._accessory_document(surfaces, asset)
+                     for part, surfaces in self.skin_details.items() if part != "MouthCavity"}
+            cavity = self.skin_details.get("MouthCavity")
+            doc = bind_g9_material_hierarchy({G9_FIGURE: doc, **parts}, asset_id=asset,
+                                             figure_patch=self._accessory_document(cavity, asset) if cavity else None)
         if route == PBR:
             readiness = check_skin_readiness(doc, allow_head_lip_map=self.has_lip_bake)
             for issue in readiness.issues:
                 self.review(route, ", ".join(issue.surfaces), issue.kind.replace("_", " "), issue.channel)
             self.report["skin_readiness"] = {"ready": readiness.ready, **asdict(readiness)}
-        self.emit(name, doc, self.preset, category="Skin", symbol="SKIN", description=route)
-        surfaces = extract_surfaces(doc, owner=G9_FIGURE if self.source.hierarchical else None)
+        self.emit(name, doc, self.preset, category="Skin", symbol="SKIN", description=route, title=self.skin_label or None)
+        surfaces = extract_surfaces(doc, owner=G9_FIGURE if hierarchy else None)
         try:
             self.audit_joins(route, surfaces)
         except (ValueError, KeyError, OSError) as exc:
@@ -896,7 +1075,7 @@ class _Export:
         if mapped == {"Head"} and same_weight and head.get("image_file") and _gamma_ok(head, False):
             try:
                 geometry, uv_set = self._target_geometry()
-                path = self.content / unquote(head["image_file"]).lstrip("/")
+                path = self.output_texture(unquote(head["image_file"]).lstrip("/"))
                 corrected = reconcile_head_weight(read_pixels(path, False), geometry, uv_set)
                 head["image_file"] = self.put(PBR, "Head", "SpecularWeightJoin", corrected, False)
             except (OSError, ValueError, KeyError) as exc:
@@ -908,7 +1087,7 @@ class _Export:
             {p.get("value") for p in props.values()}
         ) != 1:
             return
-        paths = {z: self.content / unquote(p["image_file"]).lstrip("/") for z,p in props.items()}
+        paths = {z: self.output_texture(unquote(p["image_file"]).lstrip("/")) for z,p in props.items()}
         dimensions = {zone: QImageReader(str(path)).size() for zone, path in paths.items()}
         if any(size.isEmpty() or size.width() != size.height() for size in dimensions.values()):
             return
@@ -961,7 +1140,7 @@ class _Export:
                         url = layer["url"]
                     samples = 1
                     if url:
-                        image = read_pixels(self.content / unquote(url).lstrip("/"), False)
+                        image = read_pixels(self.output_texture(unquote(url).lstrip("/")), False)
                         length = np.maximum(np.linalg.norm(shift, axis=1, keepdims=True), 1e-8)
                         points = pos + shift * np.minimum(1, .5 / max(image.shape[:2]) / length)
                         samples = sample(image, points)[:,0]
@@ -1019,7 +1198,7 @@ class _Export:
                 stack = rebase_color_stack({"map_gamma": 0, "map": template}, prop)
                 layers_by_donor = [{i: (self.path(layers[n]["url"]), 1) for i, layers in stacks.items()}
                                    for n in range(1, len(template))]
-                base_path = self.content / unquote(prop["image_file"]).lstrip("/")
+                base_path = self.output_texture(unquote(prop["image_file"]).lstrip("/"))
                 paths = [base_path, *(path for inputs in layers_by_donor for path, _ in inputs.values())]
                 size = self.map_size(paths, max(ids.shape), "Overlays", zone, key)
                 stack["map_size"] = [size, size]
@@ -1042,24 +1221,53 @@ class _Export:
         self.emit(name, as_native_lie_preset(material), source, category="LIE Overlay", symbol="LIE",
                   description="Layered image preset")
 
-    def accessory(self, part, materials, file, name, index):
+    def _eye_lookup(self, uv, ids, names, eye_uvs):
+        layout = next(iter(set(eye_uvs.values()) - {self.source.uv}), None)
+        if layout is None:
+            return uv
+        source = replace(self.source, uv=layout)
+        manifest = compatible_prepared_transfer(self.alternate_transfers, source)
+        alternate = TransferBundle(manifest or BUNDLED_TRANSFERS, source)
+        other_uv, other_ids, other_names = alternate.load("Eyes")
+        if uv.shape != other_uv.shape or names != other_names or not np.array_equal(ids, other_ids):
+            raise ValueError("The two verified eye UV lookups do not share the same target regions")
+        updated = uv.copy()
+        for slot, region in names.items():
+            if eye_uvs.get(region) == layout:
+                updated[ids == slot] = other_uv[ids == slot]
+        return updated
+
+    def _accessory_surfaces(self, part, materials, index, edits=None, eye_uvs=None):
         if part not in self.bundle.parts:
             raise ValueError(f"No verified {part} UV transfer in this bundle")
-        _, owner, targets, channels = ATTACHMENTS[part]
+        _, _, targets, channels = ATTACHMENTS[part]
         uv, ids, names = self.bundle.load(part)
+        if part == "Eyes" and eye_uvs:
+            uv = self._eye_lookup(uv, ids, names, eye_uvs)
         grid = TransferGrid(uv, ids)
         if part == "Eyes" and not {"Pupils", "Irises", "Sclera"} <= set(names.values()):
             raise ValueError("Eyes need a surface-aware pupil, iris and sclera transfer")
-        missing = set(names.values()) - materials.keys()
+        needed = set(names.values())
+        if part == "Mouth" and edits is not None:
+            needed &= edits.keys()
+        missing = needed - materials.keys()
         if missing:
             raise ValueError("Missing source surfaces: " + ", ".join(sorted(missing)))
         output = {}
         saved = {}
         for zone, primary in targets.items():
+            if edits is not None and part in ("Mouth", "MouthCavity") and primary not in edits:
+                continue
             subset = names if part != "Mouth" else {i:n for i,n in names.items() if n == primary}
+            if not subset:
+                continue
             donors = {i: (n, materials[n]) for i, n in subset.items()}
             props = {}
             for key in channels:
+                if edits is not None and not any(key in edits.get(n, ()) for n in subset.values()):
+                    continue
+                if not any(key in donor.channels for _, donor in donors.values()):
+                    continue
                 token = primary, key
                 if token not in saved:
                     pixels, value, ids = self._project_channel(
@@ -1068,21 +1276,45 @@ class _Export:
                     saved[token] = (
                         self.put("Accessories", part, f"{index}_{primary}_{key}", pixels,
                                  _color(key, materials[primary].channels.get(key, {})),
-                                 base_color_ids=ids if key == "diffuse" else None),
+                                 coverage_ids=ids),
                         value,
                     ) if pixels is not None else (None, value)
                 path, value = saved[token]
-                if path:
+                if path or (key == "diffuse" and (part in SKIN_DETAILS or edits is not None)):
                     props[key] = {"image_file": path, "value": value,
                                   "type": "color" if key != "Cutout Opacity" else "float"}
             if props:
                 output[zone] = SurfaceMaterial(channels=props, slots={"diffuse":"diffuse"})
         if not output:
             raise ValueError("No compatible authored texture bindings")
+        return output
+
+    @staticmethod
+    def _accessory_document(output, asset):
+        return build_g9_material_preset(output, {z:z for z in output}, asset_id=asset, shader_url=None)
+
+    def prepare_skin_details(self):
+        for part in SKIN_DETAILS:
+            self.check_cancel()
+            if set(ATTACHMENTS[part][2].values()) <= self.skin.keys():
+                detail = self.attempt("Accessories", part, self._accessory_surfaces, part, self.skin, 0)
+                if detail:
+                    self.skin_details[part] = detail
+        if self.skin_details:
+            self.report["included_skin_details"] = list(self.skin_details)
+
+    def accessory(self, part, materials, file, name, index, edits=None, eye_uvs=None):
+        output = self._accessory_surfaces(part, materials, index, edits=edits, eye_uvs=eye_uvs)
         asset = self.asset(name)
-        doc = build_g9_material_preset(output, {z:z for z in output}, asset_id=asset, shader_url=None)
+        doc = self._accessory_document(output, asset)
+        owner = ATTACHMENTS[part][1]
+        parts = {owner: doc}
+        if part == "Mouth" and edits is not None and "Mouth" in edits and "MouthCavity" in self.bundle.parts:
+            cavity = self.attempt("Accessories", name, self._accessory_surfaces, "MouthCavity", materials, index, edits)
+            if cavity:
+                parts[G9_FIGURE] = self._accessory_document(cavity, asset)
         title, symbol = ATTACHMENT_PREVIEWS[part]
-        self.emit(name, bind_g9_material_hierarchy({owner:doc}, asset_id=asset), file, category=title,
+        self.emit(name, bind_g9_material_hierarchy(parts, asset_id=asset), file, category=title,
                   symbol=symbol, description="Material preset", title=f"{title} - Default" if file is None else None)
 
     def default_accessories(self):
@@ -1097,7 +1329,7 @@ class _Export:
                 except (ValueError, KeyError) as exc:
                     self.review("Accessories", name, str(exc))
         for part, (_, _, zones, _) in ATTACHMENTS.items():
-            if not set(zones.values()) <= materials.keys():
+            if part in SKIN_DETAILS or not set(zones.values()) <= materials.keys():
                 continue
             self.attempt("Accessories", part, self.accessory,
                          part, materials, None, f"Accessories/{part} - Default.duf", 0)
@@ -1218,7 +1450,7 @@ class _Export:
                 blend_female_folds(pixels, self.female_folds[field_key], read_pixels(source_path, color),
                                    scale, color=color)
         path = self.put("Anatomical Elements", anatomy_part, f"{tag}_{channel}", pixels, color,
-                        base_color_ids=ids if channel == "diffuse" else None)
+                        coverage_ids=ids)
         result = path, neutral if color else gain
         self.anatomy_maps[signature] = result
         return result
@@ -1394,6 +1626,18 @@ class _Export:
                 check(url, role)
 
         uv_assignments = set()
+        eye_assignments = {}
+
+        def remember_eye_uv(region, url):
+            native = self.source.generation == "G8.1"
+            layouts = {_uv(gender, native).casefold(): f"Base {'8.1 ' if native else ''}{gender}"}
+            if native:
+                layouts[_uv(gender, False).casefold()] = f"Base {gender}"
+            value = layouts.get(unquote(url).casefold())
+            if not value or eye_assignments.get(region, value) != value:
+                raise ValueError(f"{region}: UV does not match the verified eye layouts: {url}")
+            eye_assignments[region] = value
+
         active_animations = set(animations)
         for row in scene.get("animations", ()):
             for target, address in _material_animations({"animations": (row,)}):
@@ -1405,22 +1649,35 @@ class _Export:
                 if (len(keys) != 1 or len(keys[0]) != 2 or keys[0][0] != 0
                         or not isinstance(keys[0][1], str) or not keys[0][1]):
                     raise ValueError("Animated variant UV assignments are not supported")
-                uv_assignments.add(unquote(keys[0][1]).casefold())
+                if part == "Eyes":
+                    region = address.partition(":?")[0]
+                    if region in EYE_REGIONS:
+                        remember_eye_uv(region, keys[0][1])
+                else:
+                    uv_assignments.add(unquote(keys[0][1]).casefold())
         library = {unquote(row["id"]): row for row in doc.get("material_library", ())}
         if not rows and owner is None:
             rows = tuple(library.values())
         authored = uv_assignments
         for row in (*geometries, *rows):
+            regions = EYE_REGIONS.intersection(row.get("groups", ())) if part == "Eyes" else ()
             seen = set()
             while row:
                 if row.get("uv_set"):
                     url = unquote(row["uv_set"]).casefold()
-                    authored.add(url)
+                    if part == "Eyes":
+                        for region in regions:
+                            if region not in eye_assignments:
+                                remember_eye_uv(region, url)
+                    else:
+                        authored.add(url)
                 ref = unquote(row.get("url", ""))
                 if not ref.startswith("#") or ref in seen:
                     break
                 seen.add(ref)
                 row = library.get(ref[1:])
+        if part == "Eyes":
+            return eye_assignments
         if not authored:
             if cross:
                 raise ValueError("The preset does not explicitly identify the stock female-for-male graft UV.")
@@ -1436,9 +1693,14 @@ class _Export:
         else:
             # Fitted lashes and tears have their own stock UVs, not the skin UV.
             allowed = set()
+            if role == "Lashes":
+                g81 = self.source.generation == "G8.1"
+                folder = f"{gender}{' 8_1' if g81 else ''} Eyelashes"
+                filename = f"Genesis8{'_1' if g81 else ''}{gender}Eyelashes.dsf"
+                stock_assets.add(f"/data/DAZ 3D/Genesis 8/{folder}/{filename}")
             for asset in stock_assets:
-                path = _inside(self.daz_library, asset.lstrip("/"))
-                if path.is_file():
+                paths = (_inside(root, asset.lstrip("/")) for root in self.libraries)
+                if path := next((p for p in paths if p.is_file()), None):
                     for geometry in read_dson(path).get("geometry_library", ()):
                         if url := unquote(geometry.get("default_uv_set") or ""):
                             allowed.add((asset + url if url.startswith("#") else url).casefold())
@@ -1463,28 +1725,93 @@ class _Export:
         planned = []
         for group, rows, owner in self._variant_materials(doc):
             for part, allowed in VARIANT_SURFACES.items():
-                if set(group) <= allowed and set(ATTACHMENTS[part][2].values()) <= group.keys():
-                    self._validate_variant(doc, rows, part, owner)
-                    planned.append((part, group))
+                required = set(ATTACHMENTS[part][2].values())
+                if (group.keys() <= allowed and group.keys() & required
+                        and required <= self.skin.keys() | group.keys()):
+                    eye_uvs = self._validate_variant(doc, rows, part, owner)
+                    planned.append((part, group, eye_uvs))
                     break
         if not planned:
             raise ValueError("Needs a separate material pass (e.g. shell, graft, volume, brow, or shader makeup).")
-        for position, (part, group) in enumerate(planned, 1):
+        for position, (part, group, eye_uvs) in enumerate(planned, 1):
             materials = dict(self.skin)
             for key, patch in group.items():
                 donor = deepcopy(materials.get(key, SurfaceMaterial()))
-                donor.images.update(patch.images)
                 for ch, prop in patch.channels.items():
-                    combined = donor.channels.setdefault(ch, {})
-                    if "image" in prop or "image_file" in prop:
-                        combined.pop("image", None)
-                        combined.pop("image_file", None)
-                    combined.update(prop)
+                    prop = deepcopy(prop)
+                    if prop.get("image"):
+                        ref = unquote(prop["image"].removeprefix("#"))
+                        alias = "variant-" + ref
+                        while alias in donor.images:
+                            alias = "variant-" + alias
+                        donor.images[alias] = patch.images[ref]
+                        prop["image"] = "#" + alias
+                    _update_channel(donor.channels.setdefault(ch, {}), prop)
                 materials[key] = donor
             parent = Path("Accessories") / part
             if len(planned) > 1:
                 parent /= f"{part} {position}"
-            self.accessory(part, materials, file, (parent / Path(label).name).as_posix(), f"{index}_{position}")
+            self.accessory(part, materials, file, (parent / Path(label).name).as_posix(), f"{index}_{position}",
+                           edits={n: patch.channels for n, patch in group.items()}, eye_uvs=eye_uvs)
+
+    def _head_wearable_variant(self, file, label, groups):
+        if len(groups) != 1:
+            return False
+        group, _, owner = groups[0]
+        if not group or any(_shader(surface) != UBER for surface in group.values()):
+            return False
+        candidates = [item for item in self.head_wearables if group.keys() <= item[4]
+                      and (owner == item[0] if owner is not None else
+                           PurePosixPath(label).parent.parent == PurePosixPath(item[3]).parent
+                           and ("brow" in file.stem.casefold() if item[1] == "Eyebrows" else
+                                "beard" in file.stem.casefold()))]
+        if len(candidates) != 1:
+            return False
+        target, role, source, source_label, _ = candidates[0]
+
+        def rebase(url):
+            image = self.path(url)
+            with image.open("rb") as stream:
+                token = hashlib.file_digest(stream, "sha256").hexdigest()[:24]
+            destination = self.content / "Runtime/Textures/DazForge" / self.title / "Fitted Attachments"
+            destination.mkdir(parents=True, exist_ok=True)
+            destination /= token + image.suffix.lower()
+            if not destination.exists():
+                shutil.copyfile(image, destination)
+            return "/" + destination.relative_to(self.content).as_posix()
+
+        surfaces = {}
+        for name, material in group.items():
+            props, images = {}, {}
+            for key in ("diffuse", "Cutout Opacity", "Translucency Color", "Translucency Weight"):
+                if key not in material.channels:
+                    continue
+                prop = deepcopy(material.channels[key])
+                if prop.get("image_file"):
+                    prop["image_file"] = rebase(prop["image_file"])
+                if prop.get("image"):
+                    ref = unquote(prop["image"].removeprefix("#"))
+                    image = deepcopy(material.images[ref])
+                    for layer in image.get("map", ()):
+                        if set(layer) - {*LAYER_DEFAULTS, "url", "operation", "transparency", "label"}:
+                            raise ValueError("The attachment image has unsupported nested layers")
+                        if layer.get("url"):
+                            layer["url"] = rebase(layer["url"])
+                    images[ref] = image
+                props[key] = prop
+            surfaces[name] = SurfaceMaterial(channels=props, slots=material.slots, images=images)
+        name = f"Fitted Attachments/{role}/{Path(label).name}"
+        asset = self.asset(name)
+        patch = self._accessory_document(surfaces, asset)
+        _, fitted_target = wearable_target(self.title, source_label, target, role)
+        self.emit(name, bind_g9_material_hierarchy({fitted_target: patch}, asset_id=asset,
+                                                  fitted_owners=frozenset({fitted_target})),
+                  file, category=role, symbol="BROWS" if role == "Eyebrows" else "BEARD")
+        entry = self.report.setdefault("fitted_materials", {}).setdefault(target, {
+            "role": role, "source": str(source), "label": source_label, "presets": [],
+        })
+        entry["presets"].append(self.report["presets"][-1])
+        return True
 
     def _overlay_variant(self, doc, file, label, index):
         self._validate_variant(doc, doc.get("scene", {}).get("materials", ()), "Overlay")
@@ -1520,7 +1847,7 @@ class _Export:
             patch["type"] = "color" if color else "float"
             patch["default_image_gamma"] = 0 if color else 1
             patch["image_file"] = self.put(UBER, zone, f"{tag}{key}", pixels, color,
-                                           base_color_ids=ids if key == "diffuse" else None)
+                                           coverage_ids=ids if key != "Normal Map" else None)
         return patch
 
     def _skin_variant(self, doc, file, label, index, groups, graft_weight=None):
@@ -1530,7 +1857,8 @@ class _Export:
             self._validate_variant(doc, rows, "Skin", owner)
             for name, override in group.items():
                 donor = deepcopy(self.skin[name])
-                keys = override.channels.keys() & IRAY_VARIANT_CHANNELS
+                allowed = IRAY_VARIANT_CHANNELS if self.source.shader == UBER else {"diffuse"}
+                keys = override.channels.keys() & allowed
                 for key in keys:
                     prop = deepcopy(override.channels[key])
                     if prop.get("image"):
@@ -1544,7 +1872,7 @@ class _Export:
                 patched[name] = donor
                 edits[name] = keys
         if not any(edits.values()):
-            raise ValueError("No supported Iray skin property edits")
+            raise ValueError("No supported skin property edits")
 
         output = {}
         for zone in ("Head", "Body", "Arms", "Legs"):
@@ -1577,10 +1905,12 @@ class _Export:
             patch = build_g9_material_preset({"Genitalia": graft}, {"Genitalia": "Genitalia"},
                                             asset_id=asset, shader_url=None)
             preset = bind_g9_material_hierarchy({G9_FIGURE: preset, owner: patch}, asset_id=asset)
-        self.emit(name, preset, file, category="Skin Variant", symbol="SKIN", description="Iray Uber")
+        self.emit(name, preset, file, category="Skin Variant", symbol="SKIN", description=self.source.shader)
 
     def _material_variant(self, doc, file, label, index):
         groups = list(self._variant_materials(doc))
+        if self._head_wearable_variant(file, label, groups):
+            return
         grafts = [(group, rows, owner) for group, rows, owner in groups if group.keys() == {"Genitalia"}
                   and has_texture(group["Genitalia"].channels.get("diffuse", {}))]
         for group, rows, owner in grafts:
@@ -1596,8 +1926,8 @@ class _Export:
                    "Fingernails", "Toenails"}
         skin = [(group, rows, owner) for group, rows, owner in groups if group and set(group) <= allowed
                 and set(group) <= self.skin.keys()
-                and all(_shader(patch) in {None, UBER} for patch in group.values())]
-        if self.source.shader == UBER and skin:
+                and all(_shader(patch) in {None, self.source.shader} for patch in group.values())]
+        if skin:
             graft_weight = None
             handled = list(skin)
             if any("/Anatomical Elements/" in path for path in self.report["presets"]):
@@ -1625,6 +1955,8 @@ class _Export:
 
     def variants(self, variants_folder, product=None, product_roots=(), progress=lambda message: None):
         if product is not None:
+            if self.include_head_wearables:
+                self.head_wearables = discover_head_wearables(product, self.libraries)
             labels = {path.resolve(): label for path, label in product.variant_labels}
             entries = ((_variant_label(p, labels, product_roots), p) for p in product.variants)
         elif variants_folder is not None:
@@ -1666,8 +1998,17 @@ def convert_character(
     variants_folder: Path | None = None, product_dsx: Path | None = None,
     character_product: "CharacterProduct | None" = None, progress=lambda message: None,
     build_archive: bool = True,
+    preset_folders: tuple[str, ...] = (), texture_folder: str = "", skin_label: str = "",
+    skin_only: bool = False, check_cancel=no_cancel,
+    batch_textures: BatchSkinTextures | None = None, alternate_transfers: PreparedTransfer = None,
+    max_texture_quality: bool = False,
 ) -> ConversionResult:
     """Write a private archive and editable review report; never write into a source library."""
+    check_cancel()
+    if batch_textures is not None and build_archive:
+        raise ValueError("Batch textures can only be used when building a combined material package")
+    if skin_only:
+        variants_folder = None
     preset, daz_library, output = preset.resolve(), daz_library.resolve(), output.resolve()
     if preset.suffix.casefold() != ".duf" or not preset.is_file():
         raise ValueError("Select an existing .duf skin preset")
@@ -1696,6 +2037,9 @@ def convert_character(
     if (re.search(r'[\\/:*?"<>|\x00-\x1f]', title) or title in {".", ".."} or
             title.rstrip(" .") != title or len(title) > 85):
         raise ValueError("The character name cannot be used as an export folder name")
+    for part in preset_folders + tuple(part for part in (texture_folder, skin_label) if part):
+        if not part or part.rstrip(" .") != part or re.search(r'[\\/:*?"<>|\x00-\x1f]', part):
+            raise ValueError("Invalid material group folder name")
     doc = read_dson(preset)
     source = inspect_skin(doc, confirmed_uv)
     bundle = TransferBundle(transfer_folder or BUNDLED_TRANSFERS, source)
@@ -1707,24 +2051,35 @@ def convert_character(
                 bundle.use_attachment_bundle(candidate)
                 if bundle._supplemented:
                     supplemental = candidate.manifest
-    dest = output / f"{title} - Character Conversion"
+    scope = "Skin Only" if skin_only else "Character Conversion"
+    dest = output / f"{title} - {scope}"
     if dest.exists():
         raise FileExistsError(f"Export already exists: {dest}")
     routes = source.routes if source.shader == PBR or include_pbr else (UBER,)
     with tempfile.TemporaryDirectory(prefix=".daz-forge-", dir=output) as temp:
         stage = Path(temp) / "publish"
-        exporter = _Export(source, doc, preset, bundle, daz_library, stage / "Content", title, source_roots)
+        exporter = _Export(source, doc, preset, bundle, daz_library, stage / "Content", title, source_roots,
+                           preset_folders=preset_folders, texture_folder=texture_folder, skin_label=skin_label,
+                           batch_textures=batch_textures, check_cancel=check_cancel,
+                           max_texture_quality=max_texture_quality)
+        exporter.alternate_transfers = alternate_transfers
+        exporter.include_head_wearables = not build_archive
         exporter.report["requested_routes"] = list(routes)
+        exporter.report["export_scope"] = "skin_only" if skin_only else "materials"
         if supplemental:
             exporter.report["attachment_uv_transfer"] = str(supplemental)
         if product is not None:
             exporter.report["product_dsx"] = str(product.manifest)
-            for missing in product.missing:
-                exporter.review("Product", missing, "Listed in the selected DSX but not found in its library")
-            for candidate in product.skins:
-                if candidate.path != preset:
-                    exporter.review("Product", candidate.label, "Alternate full skin; not applied to the selected skin")
+            if not skin_only:
+                for missing in product.missing:
+                    exporter.review("Product", missing, "Listed in the selected DSX but not found in its library")
+                for candidate in product.skins:
+                    if candidate.path != preset:
+                        exporter.review("Product", candidate.label, "Alternate full skin; not applied to the selected skin")
+        progress("Preparing included eye and mouth materials")
+        exporter.prepare_skin_details()
         for index, route in enumerate(routes):
+            check_cancel()
             progress(f"Converting {route} skin")
             if index:
                 exporter.attempt(route, "Optional skin", exporter.skin_preset, route, progress)
@@ -1733,26 +2088,30 @@ def convert_character(
                 exporter.skin_preset(route, progress)
             except _EXPORT_ERRORS as exc:
                 raise ValueError(f"{route} export could not be built: {exc}") from exc
-        extra_groups = sorted(set(exporter.skin) - {
-            "Face", "Head", "Lips", "Ears", "EyeSocket", "Body", "Torso", "Arms", "Legs", "Fingernails", "Toenails",
-        })
-        if extra_groups or source.hierarchical:
-            exporter.review("Accessories", "Figure and fittings",
-                            "Shape, shell and graft geometry are not transferred. Fit native G9 accessories before applying their presets.")
-        exporter.default_accessories()
-        exporter.default_anatomy()
-        progress("Checking material variants")
-        exporter.variants(variants_folder, product, product_roots, progress)
+        if not skin_only:
+            extra_groups = sorted(set(exporter.skin) - {
+                "Face", "Head", "Lips", "Ears", "EyeSocket", "Body", "Torso", "Arms", "Legs", "Fingernails", "Toenails",
+            })
+            if extra_groups or source.hierarchical:
+                exporter.review("Accessories", "Figure and fittings",
+                                "Shape, shell and graft geometry are not transferred. Fit native G9 accessories before applying their presets.")
+            exporter.default_accessories()
+            check_cancel()
+            exporter.default_anatomy()
+            progress("Checking material variants")
+            exporter.variants(variants_folder, product, product_roots, progress)
+        check_cancel()
         report = stage / "Review.json"
         report.write_text(json.dumps(exporter.report, indent=2) + "\n", encoding="utf-8")
         archive = None
         if build_archive:
             progress("Validating private content archive")
-            archive = stage / f"{title} Materials.zip"
+            archive = stage / f"{title} {'Skin' if skin_only else 'Materials'}.zip"
             build_material_package(exporter.content, exporter.product.relative_to(exporter.content).as_posix(),
-                                   archive, product_name=title)
+                                   archive, product_name=title, check_cancel=check_cancel)
+        check_cancel()
         if dest.exists():
             raise FileExistsError(f"Export already exists: {dest}")
         stage.rename(dest)
     return ConversionResult(dest, dest/archive.name if archive else None, dest/report.name, tuple(exporter.report["presets"]),
-                            len(exporter.report["review"]))
+                            len(exporter.report["review"]), exporter.skin_maps)

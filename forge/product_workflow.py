@@ -24,7 +24,11 @@ from forge.analyzer.support import parse_support_metadata
 from forge.character_conversion.figure_profiles import FIGURE_PROFILES, figure_profile
 from forge.character_conversion.preset_shape_export import SCHEMA as REVIEWED_SHAPE_SCHEMA
 from forge.character_conversion.preset_shape_export import integrate_preset_shapes, reviewed_recipe
-from forge.character_conversion.product_morphs import local_shape_calibration
+from forge.character_conversion.actor_fidelity import integrate_actor_fidelity
+from forge.character_conversion.product_actor import integrate_actor
+from forge.character_conversion.product_morphs import calibration_for_source, integrate_primary_dials, local_shape_calibration
+from forge.character_conversion.shape_controls import integrate_shape_controls
+from forge.character_conversion.wearable_transfer import discover_head_wearables
 from forge.character_conversion.review_preset_shapes import describe_preset_shapes
 from forge.cancellation import no_cancel
 from forge.character_conversion.prepare import ATLAS_PROFILES
@@ -315,7 +319,16 @@ def _inspect_zip(source: Path, libraries: tuple[Path, ...], control: ScanControl
                              tuple(Path(root).resolve() for root in libraries))
 
 
+def _catalog_art(store_id: str, token: str, cloud_content: Path | None) -> Path | None:
+    if cloud_content is None or store_id.casefold() != "daz 3d" or not re.fullmatch(r"[0-9]{1,10}", token):
+        return None
+    meta = cloud_content.expanduser().resolve() / "data/cloud/meta"
+    cover = meta / f"1_{int(token)}.jpg"
+    return cover if cover.is_file() else None
+
+
 def inspect_product(source: Path, *, libraries: tuple[Path, ...] = (), progress=lambda message: None,
+                    cloud_content: Path | None = None,
                     control: ScanControl | None = None) -> ProductInspection:
     source = Path(source).resolve()
     if source.suffix.casefold() == ".zip":
@@ -360,11 +373,12 @@ def inspect_product(source: Path, *, libraries: tuple[Path, ...] = (), progress=
     owned_image = installed.image if installed.image and any(
         Path(file.source_path) == installed.image for file in scan.files
     ) else None
+    cover = _catalog_art(metadata.store_id, metadata.product_token, cloud_content) or owned_image
     return ProductInspection(
         installed.manifest,
         ProductMetadata(metadata.product_name or installed.manifest.stem, metadata.store_id, metadata.vendor,
                         metadata.artists, metadata.product_token, metadata.global_id,
-                        str(owned_image) if owned_image else ""),
+                        str(cover) if cover else ""),
         ", ".join(sorted(generations)), character.skins,
         tuple(dict.fromkeys((*scan.hard_errors, *scan.warnings))), scan, snapshot, installed, character, tuple(assets),
     )
@@ -490,6 +504,7 @@ def task_options(inspection: ProductInspection, *, mode: str, preset: PoseConver
     can_export_pbr = False
     requires_setup = False
     presets = ()
+    ready = ()
     if preset is not PoseConversionPreset.G8_TO_G9:
         skin_status, skin_message = "Not supported", "Skin conversion currently targets Genesis 9 only."
     elif inspection.scan.source_kind == "zip" and skin_count:
@@ -535,6 +550,9 @@ def task_options(inspection: ProductInspection, *, mode: str, preset: PoseConver
                 result[0] = TaskOption("shape", "Shapes", shape, "Included with Skin & makeup",
                                        "Reviewed Genesis 9 dials and presets. Rigging and grafts are separate.",
                                        included_paths=_reviewed_shape_inclusions(recipe, inspection.assets))
+            elif len(ready) == 1 and inspection.installed and calibration_for_source(ready[0].source, shape_calibration):
+                result[0] = TaskOption("shape", "Shapes", shape, "Attempted with Skin & makeup",
+                                       "Forge checks the primary dials against the local fit before packaging.")
     result.append(TaskOption("skin", "Skin & makeup", skin_count, skin_status if skin_count else "Not in product",
                              skin_message if skin_count else "", setup_action, setup_profile, can_export_pbr,
                              requires_setup, presets))
@@ -557,6 +575,15 @@ def task_options(inspection: ProductInspection, *, mode: str, preset: PoseConver
                                  f"{target} version. Repack as-is keeps the original files."))
     for key, label in (("wardrobe", "Wardrobe & accessories"), ("props", "Props"), ("shaders", "Shader presets")):
         found = count(key)
+        if key == "wardrobe" and found and inspection.character and any(figure_profile(p.source) for p in ready):
+            paths = tuple(item[3] for item in discover_head_wearables(
+                inspection.character, (*inspection.character.roots, inspection.character.root),
+            ))
+            if paths:
+                description = "Head wearables can be fitted during the skin export. Other wearables are copy only."
+                result.append(TaskOption(key, label, found, "Included with Skin & makeup", description,
+                                         included_paths=paths))
+                continue
         result.append(TaskOption(key, label, found, "Copy only" if found else "Not in product",
                                  "Use Repack as-is to include the original files." if found else ""))
     return tuple(result)
@@ -691,10 +718,10 @@ def _pose_scan(inspection: ProductInspection, preset: PoseConversionPreset) -> S
 
 
 def _converted_material_package(inspection, request, metadata, target, g9_library, progress, prepared_transfer, control,
-                                *, shape_calibration=None):
+                                *, shape_calibration=None, studio=None):
     with TemporaryDirectory(prefix=".mat-", dir=target) as staging:
         return _build_material_dim(inspection, request, metadata, target, g9_library, progress, prepared_transfer,
-                                   Path(staging), control, shape_calibration=shape_calibration)
+                                   Path(staging), control, shape_calibration=shape_calibration, studio=studio)
 
 
 def _material_preset_categories(role, source_hint=None):
@@ -709,8 +736,24 @@ def _material_preset_categories(role, source_hint=None):
     return [f"{root}/{leaf}"] if leaf else []
 
 
+def _integrate_calibrated_actor(content, details, installed, library, calibration, source, name, progress,
+                                *, studio, check_cancel):
+    integrate_primary_dials(content, details, installed, library, calibration, source, name, progress, studio=studio)
+    check_cancel()
+    libraries = tuple(dict.fromkeys((*installed.roots, library)))
+    title = g9_product_name(name)
+    integrate_shape_controls(content, details, installed, libraries, calibration, title)
+    actors = {entry.file for entry in installed.declarations
+              if entry.file and entry.file.suffix.casefold() == ".duf"
+              and entry.hint and entry.hint.content_type.casefold() == "actor/character"}
+    integrate_actor(content, details, libraries, title, progress, studio=studio,
+                    source_preset=next(iter(actors)) if len(actors) == 1 else None)
+    check_cancel()
+    integrate_actor_fidelity(content, details, installed, libraries, calibration, progress, studio=studio)
+
+
 def _build_material_dim(inspection, request, metadata, target, g9_library, progress, prepared_transfer, staging, control,
-                        *, shape_calibration=None):
+                        *, shape_calibration=None, studio=None):
     check_cancel = control.check if control else no_cancel
     check_cancel()
     plans = _skin_plans(inspection, request.skin, request.uv, g9_library, prepared_transfer)
@@ -733,7 +776,7 @@ def _build_material_dim(inspection, request, metadata, target, g9_library, progr
 
         source = next((p.source for p in plans if p.ready and figure_profile(p.source)), None)
         integrate_head_wearables(content, details, inspection.character, source, g9_library,
-                                 request.metadata.name, progress, check_cancel=check_cancel)
+                                 request.metadata.name, progress, studio=studio, check_cancel=check_cancel)
     if inspection.installed and any(asset.category == "shape" for asset in inspection.assets):
         sources = [plan.source for plan in plans if plan.ready and figure_profile(plan.source)]
         source = next((source for source in sources
@@ -741,7 +784,11 @@ def _build_material_dim(inspection, request, metadata, target, g9_library, progr
                       sources[0] if sources else None)
         reviewed = integrate_preset_shapes(content, details, inspection.installed, g9_library, shape_calibration,
                                            source, request.metadata.name, progress)
-        if not reviewed:
+        calibration = calibration_for_source(source, shape_calibration) if len(sources) == 1 else None
+        if not reviewed and calibration is not None:
+            _integrate_calibrated_actor(content, details, inspection.installed, g9_library, calibration, source,
+                                        request.metadata.name, progress, studio=studio, check_cancel=check_cancel)
+        elif not reviewed:
             details["review"].append({"route": "Shape", "target": "Shaping presets",
                                       "reason": "Not exported: no reviewed Genesis 9 fit for this product."})
             if source:
@@ -757,7 +804,10 @@ def _build_material_dim(inspection, request, metadata, target, g9_library, progr
     contract["product"].update(metadata)
     hints = dict(inspection.scan.declared_hints)
     for row in contract["rows"]:
-        if row["path"].casefold().endswith(".duf"):
+        if row["path"] == details.get("actor"):
+            row["final"].update(content_type="Actor/Character", categories=["/Default/Figures/People"],
+                                compatibilities=["/Genesis 9"])
+        elif row["path"].casefold().endswith(".duf"):
             final = row["final"]
             if wearable := details.get("wearables", {}).get(row["path"]):
                 final.update(content_type=wearable["content_type"], categories=[wearable["category"]],
@@ -770,15 +820,20 @@ def _build_material_dim(inspection, request, metadata, target, g9_library, progr
                              categories=[f"/Default/Shaping/{action}/{region}"],
                              compatibilities=["/Genesis 9"])
                 continue
-            source_hint = hints.get(hints_by_preset.get(row["path"]))
+            preset = details.get("preset_metadata", {}).get(row["path"], {})
+            labels = dict(inspection.character.variant_labels) if inspection.character else {}
+            source_label = labels.get(Path(preset["source"])) if preset.get("source") else None
+            source_hint = hints.get(source_label or hints_by_preset.get(row["path"]))
             role = details.get("preset_categories", {}).get(row["path"])
             if role is None and PurePosixPath(row["path"]).name.casefold().startswith("01 skin - "):
                 role = "Skin"
-            if source_hint and role == "Skin":
+            if source_hint:
                 final["audience"] = source_hint.audience
                 final["userwords"] = source_hint.userwords
             if categories := _material_preset_categories(role, source_hint):
-                final.update(content_type="Preset/Materials/MDL", categories=categories)
+                content_type = ("Preset/Materials/Hierarchical/MDL"
+                                if row["asset_type"] == "preset_hierarchical_material" else "Preset/Materials/MDL")
+                final.update(content_type=content_type, categories=categories)
             final["compatibilities"] = ["/Genesis 9"]
     progress("Building the DIM package")
     package = build_dim_package(scan, contract, target, check_cancel=check_cancel)
@@ -802,7 +857,7 @@ def _blocked_skin_records(plans):
 def _convert_material_batch(plans, character, request, library, staging, content, progress, check_cancel):
     ready = tuple(plan.candidate for plan in plans if plan.ready)
     records = _blocked_skin_records(plans)
-    details = {"presets": [], "preset_categories": {}, "review": [], "skins": records}
+    details = {"presets": [], "preset_categories": {}, "preset_metadata": {}, "review": [], "skins": records}
     hints = {}
     if not ready:
         return details, hints
@@ -845,6 +900,7 @@ def _convert_material_batch(plans, character, request, library, staging, content
         records.append({"source": candidate.label, "status": "Converted", "details": report})
         details["presets"].extend(report["presets"])
         details["preset_categories"].update(report.get("preset_categories", {}))
+        details["preset_metadata"].update(report.get("preset_metadata", {}))
         for owner, entry in report.get("fitted_materials", {}).items():
             fitted = details.setdefault("fitted_materials", {})
             if owner in fitted and fitted[owner]["source"] == entry["source"]:
@@ -859,7 +915,7 @@ def _convert_material_batch(plans, character, request, library, staging, content
 def export_product(inspection: ProductInspection, request: ProductRequest, *, output_dir: Path,
                    g9_library: Path | None = None, token_registry_path: Path | None = None,
                    progress=lambda message: None, prepared_transfer: PreparedTransfer = None,
-                   control: ScanControl | None = None) -> ProductExportResult:
+                   control: ScanControl | None = None, studio: Path | None = None) -> ProductExportResult:
     check_cancel = control.check if control else no_cancel
     check_cancel()
     output = Path(output_dir).resolve()
@@ -882,6 +938,7 @@ def export_product(inspection: ProductInspection, request: ProductRequest, *, ou
     destination = _safe_destination(output, request.metadata.name)
     registry = load_product_token_registry(token_registry_path) if token_registry_path else ProductTokenRegistry()
     ready_count = sum(options[key].ready for key in requested)
+    flat_skin = ready_count == 1 and "skin" in requested and options["skin"].ready
     outcomes = []
     records = []
     diagnostics = list(inspection.diagnostics)
@@ -925,7 +982,7 @@ def export_product(inspection: ProductInspection, request: ProductRequest, *, ou
                     elif key == "skin":
                         package, details = _converted_material_package(
                             inspection, request, metadata, task_dir, g9_library, progress, prepared_transfer, control,
-                            shape_calibration=shape_calibration,
+                            shape_calibration=shape_calibration, studio=studio,
                         )
                         task_details[key] = details
                         failed = sum(record["status"] != "Converted" for record in details.get("skins", ()))
@@ -945,7 +1002,7 @@ def export_product(inspection: ProductInspection, request: ProductRequest, *, ou
                     zip_count = sum(file.suffix.casefold() == ".zip" for file in files)
                     if zip_count > 1:
                         message += f" Split into {zip_count} DIM ZIPs; install every part."
-                    if requested == ("skin",):
+                    if key == "skin" and flat_skin:
                         for file in files:
                             file.rename(publish / file.name)
                         published_files = tuple(destination / file.name for file in files)

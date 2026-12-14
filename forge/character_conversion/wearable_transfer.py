@@ -209,7 +209,9 @@ def _stage_item(item, native, staged, content, libraries, title, group):
     for relative in item["presets"]:
         path = _reference_file(content, relative)
         document = read_dson(path)
-        _rewrite_hmat(document, item["target"], item["target"])
+        nodes = document["scene"].get("nodes", ())
+        owner = item["owner"] if any(node.get("id") == item["owner"] for node in nodes) else item["target"]
+        _rewrite_hmat(document, owner, item["target"])
         patches.append((path, document))
     return patches
 

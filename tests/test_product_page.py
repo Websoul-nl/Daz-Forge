@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QSize, Qt, QUrl
 from PySide6.QtGui import QCloseEvent, QDropEvent, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog
 
 from forge.material_converter.character import PBR, UBER
 from forge.library_setup import BASE_ASSETS, G9_GEOMETRY, G9_UV
@@ -214,6 +214,40 @@ def test_product_default_drop_and_browse_clear_old_review(qapp, tmp_path, monkey
     assert page.inspection is None
     assert page.editor.isHidden()
     assert page.status.text() == "Inspection failed: Invalid DSX"
+
+
+def test_product_picker_remembers_folder_across_launches(qapp, tmp_path, monkeypatch):
+    support = tmp_path / "Runtime" / "Support"
+    support.mkdir(parents=True)
+    source = support / "Pablo.dsx"
+    source.touch()
+    window = _window(tmp_path)
+    monkeypatch.setattr(window.product_page, "inspect_source", lambda: None)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(source), ""))
+    window.product_page.browse_button.click()
+    settings_path = tmp_path / "settings.json"
+    assert load_settings(settings_path).last_product_folder == str(support)
+    assert window.save_settings_from_page(window.settings_page)
+    window.close()
+
+    settings = load_settings(settings_path)
+    assert settings.last_product_folder == str(support)
+    starts = []
+
+    def cancel(_parent, _title, start, _filter):
+        starts.append(start)
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", cancel)
+    restarted = _window(tmp_path, app_settings=settings)
+    restarted.product_page.browse_button.click()
+    assert restarted.product_page._source is None
+    assert load_settings(settings_path).last_product_folder == str(support)
+    source.unlink()
+    support.rmdir()
+    restarted.product_page.browse_button.click()
+    assert starts == [str(support), ""]
+    restarted.close()
 
 
 def test_launcher_shows_product_first_and_draws_the_settings_icon(qapp, tmp_path, monkeypatch):

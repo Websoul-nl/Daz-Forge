@@ -182,6 +182,30 @@ def test_convert_selected_pose_with_original_metadata_while_other_categories_nee
     assert (root / POSE).is_file()
 
 
+def test_full_product_keeps_only_ready_skin_package_at_export_root(tmp_path, monkeypatch):
+    _, src = _mixed(tmp_path)
+    inspection = inspect_product(src)
+    monkeypatch.setattr(product_workflow, "task_options", lambda *args, **kwargs: (
+        product_workflow.TaskOption("shape", "Shape", 1, "DAZ handoff"),
+        product_workflow.TaskOption("skin", "Skin & makeup", 1, "Ready"),
+    ))
+
+    def package_skin(inspection, request, metadata, target, *args, **kwargs):
+        package = target / "Mira.zip"
+        with ZipFile(package, "w") as archive:
+            archive.writestr("Manifest.dsx", "<DAZInstallManifest/>")
+        return SimpleNamespace(zip_paths=(package,)), {"presets": ["Skin.duf"], "review": []}
+
+    monkeypatch.setattr(product_workflow, "_converted_material_package", package_skin)
+    request = ProductRequest("convert", replace(inspection.metadata, name="Mira"), ("shape", "skin"))
+    result = export_product(inspection, request, output_dir=tmp_path / "Output")
+    shape, skin = result.outcomes
+    assert (shape.status, skin.status) == ("Needs review", "Converted")
+    assert skin.files == (result.folder / "Mira.zip",)
+    assert skin.files[0].is_file() and result.report.is_file()
+    assert not (result.folder / "skin").exists()
+
+
 def test_repack_round_trip_keeps_identity_and_literal_filenames(tmp_path):
     _, src = _mixed(tmp_path)
     preview = inspect_product(src)

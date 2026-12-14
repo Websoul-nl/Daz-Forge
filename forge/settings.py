@@ -47,6 +47,7 @@ class AppSettings:
     prepared_uv_size: int = 2048
     setup_wizard_completed: bool = False
     suppress_setup_wizard: bool = False
+    last_product_folder: str = ""
 
     @property
     def effective_libraries(self) -> tuple[str, ...]:
@@ -89,6 +90,7 @@ class AppSettings:
             prepared_uv_size=size if type(size) is int and size in (2048, 4096) else defaults.prepared_uv_size,
             setup_wizard_completed=raw.get("setup_wizard_completed") is True,
             suppress_setup_wizard=raw.get("suppress_setup_wizard") is True,
+            last_product_folder=str(raw.get("last_product_folder") or ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -103,6 +105,7 @@ class AppSettings:
                 "store_id": self.default_store.store_id,
             },
             "dim_downloads_folder": self.dim_downloads_folder,
+            "last_product_folder": self.last_product_folder,
             "lm_studio_base_url": self.lm_studio_base_url,
             "next_product_number": self.next_product_number,
             "ollama_base_url": self.ollama_base_url,

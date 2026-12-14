@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -127,15 +127,16 @@ def _hierarchical_material_urls(scene: dict) -> set[str]:
         name = node.get("id")
         allowed_keys = {"id", "url", "parent"} if declared else {"id", "url"}
         if (
-            set(node) - {"geometries"} != allowed_keys or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_]+", name)
-            or name in declared or node.get("url") != f"name://@selection/{name}:"
+            set(node) - {"geometries"} != allowed_keys or not isinstance(name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]*", name)
+            or name in declared or node.get("url") != f"name://@selection/{quote(name)}:"
             or (declared and node["parent"] not in {f"#{parent}" for parent in declared})
         ):
             raise ValueError("Hierarchical material nodes must bind to the existing selection hierarchy")
         declared.add(name)
         if "geometries" in node:
             geom_id = f"{name}-1"
-            if node["geometries"] != [{"id": geom_id, "url": f"name://@selection#geometries/{name}:"}]:
+            if node["geometries"] != [{"id": geom_id, "url": f"name://@selection#geometries/{quote(name)}:"}]:
                 raise ValueError("Hierarchical material geometry must bind to the existing node")
             geometries.add("#" + geom_id)
     if "materials" in scene and (
@@ -157,8 +158,8 @@ def _hierarchical_material_urls(scene: dict) -> set[str]:
             ) and type(keys[0][1]) is bool:
                 urls.add(url)
                 continue
-        match = re.fullmatch(r"([A-Za-z0-9_]+)#materials/[^#?/]+:\?[^#?]+", url) if isinstance(url, str) else None
-        if not match or match[1] not in declared:
+        match = re.fullmatch(r"([A-Za-z0-9_.%-]+)#materials/[^#?/]+:\?[^#?]+", url) if isinstance(url, str) else None
+        if not match or unquote(match[1]) not in declared:
             raise ValueError("Hierarchical material animation targets an undeclared node or property")
         urls.add(url)
     return urls

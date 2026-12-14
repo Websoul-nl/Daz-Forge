@@ -36,11 +36,12 @@ CHARACTER_SOURCE = SourceFormat("Drop a skin preset (DUF) or product DSX", (".du
 
 
 class SourcePicker(QWidget):
-    def __init__(self, source_format, select, *, busy=lambda: False, selection=None):
+    def __init__(self, source_format, select, *, busy=lambda: False, selection=None, initial_folder=lambda: ""):
         super().__init__()
         self.source_format = source_format
         self._select = select
         self._busy = busy
+        self._initial_folder = initial_folder
         self.setAcceptDrops(True)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -96,7 +97,8 @@ class SourcePicker(QWidget):
 
     def _start_folder(self) -> str:
         if self._path is None:
-            return ""
+            folder = self._initial_folder()
+            return folder if folder and Path(folder).is_dir() else ""
         return str(self._path if self._path.is_dir() else self._path.parent)
 
     def _browse_file(self) -> None:

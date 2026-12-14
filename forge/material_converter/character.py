@@ -18,9 +18,11 @@ from forge.cancellation import no_cancel
 from forge.character_conversion.wearable_transfer import discover_head_wearables, wearable_target
 from forge.character_conversion.prepare import (
     ANATOMY_JOIN_RECIPE, FEMALE_ANATOMY_JOIN_RECIPE, FEMALE_ON_MALE_PART, FEMALE_ON_MALE_RECIPE,
-    MALE_GRAFT_MAPPING,
+    MALE_GRAFT_MAPPING, MALE_ON_FEMALE_PART, MALE_ON_FEMALE_RECIPE,
 )
-from forge.library_setup import ANATOMICAL_ASSETS, G81_FEMALE_AE_FOR_MALE, G9_GEOMETRY, G9_PBR_SHADER, G9_UV
+from forge.library_setup import (
+    ANATOMICAL_ASSETS, G81_FEMALE_AE_FOR_MALE, G81_MALE_AE_FOR_FEMALE, G9_GEOMETRY, G9_PBR_SHADER, G9_UV,
+)
 
 from .atlas import (
     TransferGrid, opaque_color_coverage, project, read_pixels, read_transfer, sample, texel_centers,
@@ -31,7 +33,8 @@ from .female_folds import blend_female_folds, prepare_female_folds
 from .g81_skin import _uv, resolve_g81_skin_layout
 from .g9_presets import G9_FEMALE_ANATOMY, G9_FIGURE, G9_MALE_ANATOMY, bind_g9_material_hierarchy, with_g9_male_anatomy_shape
 from .graft_joins import (
-    INTERNAL_CHANNELS, blend_fitted_join, match_internal_join, prepare_fitted_join, prepare_internal_join,
+    INTERNAL_CHANNELS, blend_fitted_join, match_internal_edge, match_internal_join, prepare_fitted_join,
+    prepare_internal_join,
 )
 from .iray_optics import bake_diffuse_split, diffuse_plan, supports_baked_diffuse
 from .iray_translation import Transfer, audit_iray_skin_channels, translated_iray_skin_values
@@ -40,12 +43,17 @@ from .naming import g9_character_name, g9_texture_filename
 from .normals import apply_transform
 from .package import _references, _relative_path, _walk_error, build_material_package
 from .pbr_presets import PBRSKIN_SHADER_URL, SurfaceMaterial, _update_channel, build_g9_material_preset, extract_surfaces, read_dson
-from .preset_icons import write_preset_icons
+from .preset_icons import original_preset_icons, write_preset_icons
 from .skin_detail import NATIVE_DETAIL_CHANNELS, NATIVE_DETAIL_DEPENDENCIES, build_g9_skin_preset, native_graft_detail
 from .skin_joins import compatible_skin_lighting, match_skin_lighting, reconcile_head_weight, reconcile_roughness
 from .skin_readiness import LIP_ROUGHNESS, SKIN_ZONES, check_skin_readiness
 from .source_iray import IRAY_UBER, build_g9_iray_uber_preset, rebind_iray_uber
 from .source_pbr import Preservation, has_texture, pbr_preservation_map, rebind_pbr_skin
+from .stock_accessories import StockAccessories
+from .toe_maps import (
+    TOE_SURFACES, repair_skin_gaps, repair_toe_coverage, stock_skin_footprint, stock_toe_footprint,
+    toe_projection,
+)
 from .uv_lookup import decode_uv_lookup
 from .uv_seams import paired_edges
 
@@ -57,6 +65,7 @@ UBER = "Iray Uber"
 PBR = "PBRSkin"
 UV_NAMES = ("Base Female", "Base Male", "Base 8.1 Female", "Base 8.1 Male")
 TILES = {"Head": 1001, "Body": 1002, "Arms": 1004, "Legs": 1003, "Fingernails": 1005, "Toenails": 1005}
+SOURCE_SKIN_SURFACES = TILES.keys() | {"Face", "Lips", "Ears", "EyeSocket", "Torso"}
 ATTACHMENTS = {
     "Eyes": (1006, "Genesis9Eyes", {"Eye Left": "Irises", "Eye Right": "Irises"}, ("diffuse",)),
     "Mouth": (1007, "Genesis9Mouth", {"Mouth": "Mouth", "Teeth": "Teeth"}, ("diffuse", "Translucency Color")),
@@ -85,10 +94,25 @@ ANATOMY_MAPS = {"diffuse", "Translucency Color", "Bump Strength", "Dual Lobe Spe
                 "Specular Lobe 2 Roughness", "Specular Lobe 2 Roughness Mult", "Dual Lobe Specular Weight",
                 "Ambient Occlusion Weight"}
 ANATOMY_LIGHTING_MAPS = ANATOMY_MAPS - {"diffuse", "Translucency Color", "Bump Strength"}
+SPECULAR_WEIGHT = "Dual Lobe Specular Weight"
 OVERLAY_COLOR = "Diffuse Overlay Color"
 OVERLAY_WEIGHT = "Diffuse Overlay Weight"
 OVERLAY_CHANNELS = {OVERLAY_COLOR, OVERLAY_WEIGHT}
 IRAY_VARIANT_CHANNELS = OVERLAY_CHANNELS | {"diffuse", "Normal Map", "Translucency Weight"}
+SSS_VARIANT_CHANNELS = {"Translucency Weight", "Sub Surface Enable", "Transmission Enable",
+                        "Transmitted Measurement Distance", "SSS Direction"}
+MAKEUP_SWITCHES = {"Makeup Enable", "Makeup Metallicity Enable"}
+MAKEUP_CHANNELS = MAKEUP_SWITCHES | {"Makeup Weight", "Makeup Base Color", "Makeup Roughness Mult"}
+PBR_VARIANT_CHANNELS = SSS_VARIANT_CHANNELS | MAKEUP_CHANNELS | {
+    "diffuse", "Translucency Color", "Normal Map", "Bump Strength", "Ambient Occlusion Weight",
+    "Dual Lobe Specular Weight", "Dual Lobe Specular Reflectivity", "Dual Lobe Specular Ratio",
+    "Specular Lobe 1 Roughness", "Specular Lobe 2 Roughness Mult",
+}
+FITTED_ATTACHMENT_SURFACES = {"beard": "Beard", "eyebrows": "Eyebrows", "eyebrow": "Eyebrows"}
+_CROSS_GRAFTS = {
+    FEMALE_ON_MALE_PART: ("male", "female", G81_FEMALE_AE_FOR_MALE),
+    MALE_ON_FEMALE_PART: ("female", "male", G81_MALE_AE_FOR_FEMALE),
+}
 _EXPORT_ERRORS = (ValueError, KeyError, OSError)
 SHADER_FILE = G9_PBR_SHADER.as_posix()
 BUNDLED_TRANSFERS = Path(__file__).with_name("uv_transfers")
@@ -136,6 +160,69 @@ def _shader(surface):
     return UBER if surface.shader_type == IRAY_UBER else None
 
 
+def _is_pbr_normal_reset(surfaces):
+    return (any(name in SOURCE_SKIN_SURFACES and _shader(surface) == PBR
+                and "Detail Normal Map" in surface.channels for name, surface in surfaces.items())
+            and all(surface.channels.keys() <= NATIVE_DETAIL_CHANNELS for surface in surfaces.values()))
+
+
+def _same_detail_edit(original, update, key):
+    reference = original.channels.get(key, {})
+    edit = update.channels[key]
+    for prop in ("value", "default_image_gamma", "image_modification"):
+        if prop in edit and edit[prop] != reference.get(prop):
+            return False
+    if "image_file" in edit:
+        return not reference.get("image") and edit["image_file"] == reference.get("image_file")
+    if image := edit.get("image"):
+        ref = reference.get("image")
+        if not ref:
+            return False
+        authored = update.images[unquote(image.removeprefix("#"))]
+        base = original.images[unquote(ref.removeprefix("#"))]
+        return {k: v for k, v in authored.items() if k != "id"} == {k: v for k, v in base.items() if k != "id"}
+    return True
+
+
+def _head_wearable_role(owner, surfaces):
+    normalized = {name.casefold() for name in surfaces}
+    if "eyebrow" in owner.casefold() and normalized == {"color01", "color02"}:
+        return "Eyebrows"
+    if len(normalized) == 1:
+        surface = next(iter(normalized))
+        if surface in owner.casefold():
+            return FITTED_ATTACHMENT_SURFACES.get(surface)
+    return None
+
+
+def head_wearable_owners(path, document):
+    """Identify the fitted beard or brow nodes eligible for the head-wearable workflow."""
+    relative = Path(path)
+    if ("materials" in {part.casefold() for part in relative.parts[:-1]}
+            or not any(word in relative.stem.casefold() for word in ("beard", "brow"))):
+        return {}
+    owners = {}
+    try:
+        if document["asset_info"]["type"] != "wearable":
+            return owners
+        scene = document["scene"]
+        for node in scene.get("nodes", ()):
+            name = node.get("name")
+            if (not name or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_. -]*", name)
+                    or node.get("parent") != "name://@selection:"
+                    or node.get("conform_target") != "name://@selection:"):
+                continue
+            geometries = {unquote(g["id"]) for g in node.get("geometries", ())}
+            surfaces = {group.casefold() for mat in scene.get("materials", ())
+                        if unquote(mat.get("geometry", "")).removeprefix("#") in geometries
+                        for group in mat.get("groups", ())}
+            if _head_wearable_role(name, surfaces):
+                owners[name] = surfaces
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {}
+    return owners
+
+
 def inspect_skin(document: dict, confirmed_uv: str | None = None) -> SkinSource:
     scene = document.get("scene", {})
     roots = [(unquote(n["id"]), n) for n in scene.get("nodes", ())
@@ -146,6 +233,8 @@ def inspect_skin(document: dict, confirmed_uv: str | None = None) -> SkinSource:
     if not owner and scene.get("nodes"):
         raise ValueError("No compatible Genesis 8 or 8.1 figure was found")
     surfaces = extract_surfaces(document, owner=owner)
+    if _is_pbr_normal_reset(surfaces):
+        raise ValueError("This normal-map reset is a material variant, not a full skin preset")
     if owner and "_1" in owner:
         layout = resolve_g81_skin_layout(document)
         generation, uv = "G8.1", layout.uv_name
@@ -213,6 +302,8 @@ def _variant_target(reference):
         return "G8", "male", "Anatomy"
     if name == "genesis8femalegenitalia":
         return "G8", "female", "Anatomy"
+    if match := re.fullmatch(r"(female|male)81tear", name):
+        return "G8.1", match[1], "Tear"
     match = re.fullmatch(r"genesis(81|8)(female|male)(eyelashes|tear)?(?:geom)?", name)
     if not match:
         raise ValueError(f"Unsupported variant target: {reference}")
@@ -311,7 +402,7 @@ def _read_transfer_manifest(manifest: Path, source: SkinSource | None = None) ->
 def _has_transfer_payload(manifest: Path, source: SkinSource | None = None) -> bool:
     try:
         parts = _read_transfer_manifest(manifest, source)
-        files = {part[key] for zone, part in parts.items() if zone not in {"Anatomy", FEMALE_ON_MALE_PART}
+        files = {part[key] for zone, part in parts.items() if zone != "Anatomy" and zone not in _CROSS_GRAFTS
                  for key in ("file", "normal_transform") if key in part}
         return all(_inside(manifest.parent, relative).is_file() for relative in files)
     except (OSError, ValueError):
@@ -395,12 +486,14 @@ class TransferBundle:
             raise ValueError("Invalid fitted graft weld mask")
         return TransferGrid(decode_uv_lookup(uv), ids), mix
 
-    def anatomy_join(self, shape):
-        part = self.parts["Anatomy"]
-        expected = FEMALE_ANATOMY_JOIN_RECIPE if self._female_anatomy else ANATOMY_JOIN_RECIPE
+    def anatomy_join(self, shape, zone="Anatomy"):
+        part = self.parts[zone]
+        female = self._female_anatomy and zone == "Anatomy"
+        expected = (MALE_ON_FEMALE_RECIPE if zone == MALE_ON_FEMALE_PART else
+                    FEMALE_ANATOMY_JOIN_RECIPE if female else ANATOMY_JOIN_RECIPE)
         if part.get("join_recipe") != expected:
             raise ValueError("This graft lookup is out of date. Run Prepare Forge again to rebuild the graft seam.")
-        if self._female_anatomy:
+        if female:
             return None
         with np.load(_inside(self.root, part["file"]), allow_pickle=False) as data:
             uv, mix = data["body_uv"], data["body_mix"]
@@ -408,8 +501,8 @@ class TransferBundle:
                 raise ValueError("Invalid Anatomical Elements border lookup")
         return decode_uv_lookup(uv), mix
 
-    def anatomy_refinements(self, shape):
-        part = self.parts["Anatomy"]
+    def anatomy_refinements(self, shape, zone="Anatomy"):
+        part = self.parts[zone]
         with np.load(_inside(self.root, part["file"]), allow_pickle=False) as data:
             layers = []
             for layer in ("rim", "fold"):
@@ -464,7 +557,7 @@ def _gamma_ok(prop, color, *, grayscale="average"):
 
 
 def _color(key, prop):
-    return key == "diffuse" or prop.get("type") in ("color", "float_color")
+    return key in {"diffuse", "Translucency Color", "Makeup Base Color"} or prop.get("type") in ("color", "float_color")
 
 
 def _scale(value, color):
@@ -507,7 +600,7 @@ def _blend_graft_layer(pixels, ids, layer, mix, inputs, *, color, allow_constant
 class _Export:
     def __init__(self, source, document, preset, bundle, daz_library, content, title, source_roots=(),
                  *, preset_folders=(), texture_folder="", skin_label="", batch_textures=None, check_cancel=no_cancel,
-                 max_texture_quality=False):
+                 max_texture_quality=False, include_attachment_materials=True):
         self.source, self.document, self.preset, self.bundle = source, document, preset, bundle
         self.skin = extract_surfaces(document, owner=source.owner)
         self.content, self.title = content, title
@@ -522,7 +615,7 @@ class _Export:
         self.textures.mkdir(parents=True)
         self.report = {
             "source": str(preset), "detected": asdict(source), "uv_transfer": str(bundle.manifest),
-            "presets": [], "review": [], "dependencies": [], "texture_sizes": {},
+            "presets": [], "preset_metadata": {}, "review": [], "dependencies": [], "texture_sizes": {},
             "texture_encoding": "png8-lossless" if max_texture_quality else "jpeg90-color-png8-data",
             "skin_texture_work": {"reused_maps": 0, "projections": 0, "pbr_diffuse_bakes": 0},
         }
@@ -538,11 +631,16 @@ class _Export:
         self.image_sizes = {}
         self.overlay_maps = {}
         self.anatomy_maps = {}
+        self.anatomy_presets = {}
+        self.neutral_body_specular_weight = None
         self.graft_refinements = None
         self.graft_field = None
         self.fitted_field = None
         self.fitted_weld = None
         self.female_folds = {}
+        self.fitted_wearables = {}
+        self._toe_projection_unavailable = False
+        self.include_attachment_materials = include_attachment_materials
 
     def review(self, route, target, reason, channel=None):
         item = {"route": route, "target": target, "reason": reason}
@@ -563,6 +661,7 @@ class _Export:
         report, saved = deepcopy(self.report), self.saved_pixels.copy()
         skin_maps = self.skin_maps.copy()
         base, has_lip_bake = self.base, self.has_lip_bake
+        neutral_weight = self.neutral_body_specular_weight
         try:
             return action(*args)
         except _EXPORT_ERRORS as exc:
@@ -574,6 +673,7 @@ class _Export:
             self.report, self.saved_pixels = report, saved
             self.skin_maps = skin_maps
             self.base, self.has_lip_bake = base, has_lip_bake
+            self.neutral_body_specular_weight = neutral_weight
             self.overlay_maps = overlay_maps
             self.anatomy_maps = anatomy_maps
             self.review(route, target, f"Not exported: {exc}")
@@ -622,8 +722,8 @@ class _Export:
         if identity in self.saved_pixels:
             return self.saved_pixels[identity]
         safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", key)
-        if zone == FEMALE_ON_MALE_PART:
-            tile = 1012
+        if zone in _CROSS_GRAFTS:
+            tile = 1012 if zone == FEMALE_ON_MALE_PART else 1011
         elif zone == "Anatomy":
             tile = 1012 if self.source.uv.endswith(" Female") else 1011
         else:
@@ -701,7 +801,8 @@ class _Export:
             self.review(route, zone, f"Source exceeds the {MAX_OUTPUT_SIZE}px export limit.", key)
         return min(requested, MAX_OUTPUT_SIZE)
 
-    def emit(self, relative, doc, source=None, *, category, symbol="", description="", title=None):
+    def emit(self, relative, doc, source=None, *, category, symbol="", description="", title=None,
+             inherit_source_metadata=True):
         self.check_cancel()
         path = self.product / relative
         maps, deps = _references(doc)
@@ -719,6 +820,9 @@ class _Export:
         relative = path.relative_to(self.content).as_posix()
         self.report["presets"].append(relative)
         self.report.setdefault("preset_categories", {})[relative] = category
+        self.report["preset_metadata"][relative] = {
+            "category": category, "source": str(source) if source is not None and inherit_source_metadata else None,
+        }
 
     def asset(self, relative):
         return "/" + (self.product / relative).relative_to(self.content).as_posix()
@@ -774,8 +878,58 @@ class _Export:
         if projection is None:
             return None, slider, None
         inputs, color, size = projection
-        uv, ids = grid.at_size(size)
-        return project(uv, ids, inputs, color=color), slider, ids
+        pixels, ids = self._project_skin(grid, inputs, color, size)
+        return pixels, slider, self._repair_projection(route, zone, key, pixels, ids, donors, inputs)
+
+    def _repair_projection(self, route, zone, key, pixels, ids, donors, inputs):
+        if (zone in TOE_SURFACES and key != "Normal Map"
+                and all((self.daz_library / asset).is_file() for asset in (G9_GEOMETRY, G9_UV))):
+            ids = self._repair_toe_channel(route, zone, key, pixels, ids, donors, inputs)
+        return self._repair_skin_gaps(route, zone, key, pixels, ids)
+
+    def _repair_skin_gaps(self, route, zone, key, pixels, ids):
+        if zone not in {"Head", "Legs"} or not all(
+            (self.daz_library / asset).is_file() for asset in (G9_GEOMETRY, G9_UV)
+        ):
+            return ids
+        try:
+            footprint = stock_skin_footprint(self.daz_library, zone, len(ids))
+            repaired, report = repair_skin_gaps(pixels, ids, footprint)
+            self.report.setdefault("skin_gap_repairs", {})[f"{route}/{zone}/{key}"] = report
+            if report["remaining"]:
+                self.review(route, zone, "Some unmapped skin texels could not be recovered from neighboring skin.", key)
+            return repaired
+        except (ValueError, KeyError, OSError) as exc:
+            self.review(route, zone, f"Skin gaps were not repaired: {exc}", key)
+            return ids
+
+    def _repair_toe_channel(self, route, zone, key, pixels, ids, donors, inputs):
+        state = self.report.setdefault("toe_map_repairs", {})
+        target = f"{route}/{zone}/{key}"
+        corrected = False
+        if zone == "Legs" and key == "diffuse" and not self._toe_projection_unavailable:
+            slot = next((slot for slot, (name, _) in donors.items() if name == "Legs" and inputs[slot][0]), None)
+            if slot is not None:
+                try:
+                    # Restrict the color projection to the matching digit. Data maps retain
+                    # valid original samples; baked tangent normals are kept on their original lookup.
+                    projection = toe_projection(self.libraries, self.source.generation, self.source.uv,
+                                                max(2048, len(ids)))
+                    ids = projection.apply(pixels, ids, slot, *inputs[slot])
+                    corrected = True
+                except (OSError, ValueError, KeyError) as exc:
+                    self._toe_projection_unavailable = True
+                    self.review(route, zone, f"Toe color refinement unavailable; repaired coverage only. {exc}", key)
+        try:
+            footprint = stock_toe_footprint(self.daz_library, zone, len(ids))
+        except (ValueError, KeyError, OSError) as exc:
+            self.review(route, zone, f"Toe coverage was not repaired: {exc}", key)
+            return ids
+        ids, report = repair_toe_coverage(pixels, ids, footprint)
+        state[target] = {**report, "digit_matched_color": corrected}
+        if report["remaining"]:
+            self.review(route, zone, "Some toe-region UV samples could not be recovered from neighboring skin.", key)
+        return ids
 
     def _regional_emission(self, zone, authored, donors, grid):
         color_key, gain_key = "Emission Color", "Luminance"
@@ -863,7 +1017,8 @@ class _Export:
             recipe = self._skin_projection_recipe(zone, key, inputs, color, size, mask_modes)
             url = self._skin_map(recipe)
             if url is None:
-                pixels, _ = self._project_skin(grid, inputs, color, size, mask_modes=mask_modes)
+                pixels, ids = self._project_skin(grid, inputs, color, size, mask_modes=mask_modes)
+                self._repair_skin_gaps(UBER, zone, key, pixels, ids)
                 url = self._put_skin_map(recipe, UBER, zone, f"{tag}{key}", pixels, color)
             disabled[key].update(image_file=url, value=[1, 1, 1] if color else 1)
         self.overlay_maps[identity] = disabled
@@ -891,7 +1046,7 @@ class _Export:
         if emission is not None:
             keys -= emission.keys()
         base_projection = None
-        base_pixels = None
+        base_pixels = base_ids = None
         for key in sorted(keys):
             if (key == "Normal Map" and route != UBER) or key in ("Detail Normal Map", "Detail Specular Roughness Mult"):
                 self.review(route, zone, "Source detail needs a verified tangent-space transfer; not copied.", key)
@@ -923,12 +1078,14 @@ class _Export:
                     pixels, ids = self._project_skin(grid, *projection)
                     if key == "Normal Map":
                         pixels = self.bundle.transform_normals(zone, pixels, ids, native_shape=grid.ids.shape)
+                    ids = self._repair_projection(route, zone, key, pixels, ids, donors, inputs)
                     # Preserve black emissive texels exactly, including at the edges of UV regions.
                     url = self._put_skin_map(recipe, route, zone, key, pixels, color,
                                              coverage_ids=ids if key not in {"Normal Map", "Emission Color"} else None)
                 if key == "diffuse" and route == PBR and not preserved:
                     base_projection = recipe, projection
                     base_pixels = pixels
+                    base_ids = ids if pixels is not None else None
                 maps[key] = url
                 sliders[key] = value
             except ValueError as exc:
@@ -981,7 +1138,9 @@ class _Export:
             if c is None or w is None:
                 # The split needs the original linear pixels, not a decoded JPEG/PNG.
                 if base_pixels is None:
-                    base_pixels, _ = self._project_skin(grid, *projection)
+                    base_pixels, base_ids = self._project_skin(grid, *projection)
+                    base_ids = self._repair_projection(route, zone, "diffuse", base_pixels, base_ids,
+                                                       donors, projection[0])
                 alpha = base_pixels[..., 3:4]
                 rgb = np.divide(base_pixels[..., :3], alpha, out=np.zeros_like(base_pixels[..., :3]), where=alpha > 0)
                 self.report["skin_texture_work"]["pbr_diffuse_bakes"] += 1
@@ -989,7 +1148,7 @@ class _Export:
                 if c is None:
                     c = self._put_skin_map(color_recipe, route, zone, "SplitColor",
                                            np.concatenate((diffuse*alpha, alpha), -1), True,
-                                           coverage_ids=grid.at_size(projection[2])[1])
+                                           coverage_ids=base_ids)
                 if w is None:
                     data = base_pixels.copy()
                     data[..., :3], data[..., 3] = weight[..., None], 1
@@ -1062,15 +1221,17 @@ class _Export:
             self._align_roughness_map(route, key, surfaces, progress)
 
     def _align_pbr_weight(self, surfaces):
-        weight = "Dual Lobe Specular Weight"
+        weight = SPECULAR_WEIGHT
         channels = {z: surfaces[z].channels.get(weight, {}) for z in SKIN_ZONES}
         mapped = {z for z,p in channels.items() if has_texture(p)}
         same_weight = len({p.get("value") for p in channels.values()}) == 1
         if mapped and same_weight:
             for zone, prop in channels.items():
                 if not has_texture(prop) and type(prop.get("value")) in (float, int):
-                    prop.update(image_file=self.put(PBR, zone, "SpecularWeightNeutral", np.ones((4,4,4), np.float32), False),
-                                default_image_gamma=1)
+                    url = self.put(PBR, zone, "SpecularWeightNeutral", np.ones((4,4,4), np.float32), False)
+                    prop.update(image_file=url, default_image_gamma=1)
+                    if zone == "Body":
+                        self.neutral_body_specular_weight = url
         head = channels["Head"]
         if mapped == {"Head"} and same_weight and head.get("image_file") and _gamma_ok(head, False):
             try:
@@ -1241,6 +1402,8 @@ class _Export:
         if part not in self.bundle.parts:
             raise ValueError(f"No verified {part} UV transfer in this bundle")
         _, _, targets, channels = ATTACHMENTS[part]
+        if part == "Mouth" and self.source.shader == PBR:
+            channels += ("Translucency Weight", "Specular Lobe 1 Roughness")
         uv, ids, names = self.bundle.load(part)
         if part == "Eyes" and eye_uvs:
             uv = self._eye_lookup(uv, ids, names, eye_uvs)
@@ -1270,7 +1433,7 @@ class _Export:
                     continue
                 token = primary, key
                 if token not in saved:
-                    pixels, value, ids = self._project_channel(
+                    pixels, value, projected_ids = self._project_channel(
                         "Accessories", part, key, materials[primary], donors, grid, bake=True,
                     )
                     saved[token] = (
@@ -1281,8 +1444,9 @@ class _Export:
                     ) if pixels is not None else (None, value)
                 path, value = saved[token]
                 if path or (key == "diffuse" and (part in SKIN_DETAILS or edits is not None)):
+                    color = _color(key, materials[primary].channels.get(key, {}))
                     props[key] = {"image_file": path, "value": value,
-                                  "type": "color" if key != "Cutout Opacity" else "float"}
+                                  "type": "color" if color else "float"}
             if props:
                 output[zone] = SurfaceMaterial(channels=props, slots={"diffuse":"diffuse"})
         if not output:
@@ -1315,9 +1479,34 @@ class _Export:
                 parts[G9_FIGURE] = self._accessory_document(cavity, asset)
         title, symbol = ATTACHMENT_PREVIEWS[part]
         self.emit(name, bind_g9_material_hierarchy(parts, asset_id=asset), file, category=title,
-                  symbol=symbol, description="Material preset", title=f"{title} - Default" if file is None else None)
+                  symbol=symbol, description="Material preset", title=f"{title} - Default" if index == 0 else None,
+                  inherit_source_metadata=index != 0)
 
-    def default_accessories(self):
+    def _default_lash_artwork(self, lashes, product):
+        if product is None or lashes is None:
+            return None
+        for file in product.variants:
+            if "lash" not in file.stem.casefold():
+                continue
+            try:
+                if not any(art and QImageReader(str(art)).canRead() for art in original_preset_icons(file)):
+                    continue
+                doc = read_dson(file)
+                for group, rows, owner in self._variant_materials(doc):
+                    if group.keys() != {"Eyelashes"}:
+                        continue
+                    self._validate_variant(doc, rows, "Lashes", owner)
+                    material = group["Eyelashes"]
+                    key = "Cutout Opacity"
+                    if (self.image(lashes, key, False) == self.image(material, key, False)
+                            and lashes.channels.get(key, {}).get("value", 1) == material.channels[key].get("value", 1)):
+                        return file
+            except _EXPORT_ERRORS:
+                continue
+        return None
+
+    def default_accessories(self, product=None):
+        self.stock_accessories = StockAccessories(self.source, self.libraries, self.path)
         materials = dict(self.skin)
         for node in self.document["scene"].get("nodes", ()):
             name = unquote(node.get("id", ""))
@@ -1329,10 +1518,44 @@ class _Export:
                 except (ValueError, KeyError) as exc:
                     self.review("Accessories", name, str(exc))
         for part, (_, _, zones, _) in ATTACHMENTS.items():
-            if part in SKIN_DETAILS or not set(zones.values()) <= materials.keys():
+            if (part in SKIN_DETAILS or not set(zones.values()) <= materials.keys()
+                    or self._stock_accessory(part, materials, part)):
                 continue
+            artwork = self._default_lash_artwork(materials.get("Eyelashes"), product) if part == "Lashes" else None
             self.attempt("Accessories", part, self.accessory,
-                         part, materials, None, f"Accessories/{part} - Default.duf", 0)
+                         part, materials, artwork, f"Accessories/{part} - Default.duf", 0)
+
+    def _stock_accessory(self, part, materials, label):
+        stock = getattr(self, "stock_accessories", None)
+        if stock is not None and (match := stock.match(part, materials)):
+            self.review("Accessories", label, f"Maps match stock {match}; kept the native G9 material.")
+            return True
+        return False
+
+    def _resolve_default_eyes(self):
+        presets = self.report["presets"]
+        default = next((name for name in presets if name.endswith("/Accessories/Eyes - Default.duf")), None)
+        if default is None:
+            return
+        original = self.content / default
+        template = read_dson(original)
+        matching = None
+        for name in presets:
+            if name == default or self.report["preset_metadata"][name]["category"] != "Eyes":
+                continue
+            candidate = read_dson(self.content / name)
+            if all(template.get(key) == candidate.get(key) for key in ("scene", "image_library", "material_library")):
+                matching = name
+                break
+        self.report.setdefault("appearance_defaults", {})["Eyes"] = matching or default
+        if matching is None:
+            return
+        original.unlink()
+        for thumbnail in (original.with_suffix(".png"), original.with_suffix(".tip.png")):
+            thumbnail.unlink(missing_ok=True)
+        presets.remove(default)
+        del self.report["preset_metadata"][default]
+        self.review("Accessories", "Eyes - Default", f"Uses the same material as {Path(matching).stem}; packaged once.")
 
     def _body_image(self, body, prop):
         url = prop.get("image_file")
@@ -1351,11 +1574,9 @@ class _Export:
         part = self.bundle.parts[anatomy_part]
         refinements = part.get("mapping") == MALE_GRAFT_MAPPING
         if refinements:
-            if self.graft_refinements is None:
-                self.graft_refinements = self.bundle.anatomy_refinements(grid.ids.shape)
             donors = {**donors, 2: self.skin[part["rim_body"]]}
         protection = join
-        if refinements and channel not in ANATOMY_LIGHTING_MAPS:
+        if refinements and channel not in ANATOMY_LIGHTING_MAPS and anatomy_part != MALE_ON_FEMALE_PART:
             # Color blends through the fitted source rim, not a second body overlay.
             join = None
         body_prop = body.channels.get(channel, {})
@@ -1370,6 +1591,15 @@ class _Export:
                 raise ValueError("Unsupported Anatomical Elements map strength")
             gain = max(1, *numbers)
 
+        neutral_weight = self.neutral_body_specular_weight
+        body_url = body_prop.get("image_file") or ""
+        if (channel == SPECULAR_WEIGHT and join is not None and neutral_weight
+                and neutral_weight in (body_url, unquote(body_url)) and not body_prop.get("image")
+                and all(s.channels.get(channel, {}).get("value") == body_value
+                        and not has_texture(s.channels.get(channel, {})) for s in donors.values())):
+            # Projecting a constant 4x4 map into UV islands introduces transparent gaps.
+            return neutral_weight, body_value
+
         def multiplier(value):
             return _scale(value, True) if color else value / gain
 
@@ -1382,11 +1612,13 @@ class _Export:
             return self.anatomy_maps[signature]
         size = self.map_size([*(path for path, _ in inputs.values()), body_file], grid.ids.shape[0],
                              "Anatomical Elements", "Genitalia", channel)
-        if join is None:
+        if join is None or anatomy_part == MALE_ON_FEMALE_PART:
             size = max(size, grid.ids.shape[0])
         uv, ids = grid.at_size(size)
         pixels = project(uv, ids, inputs, color=color)
         if refinements:
+            if self.graft_refinements is None:
+                self.graft_refinements = self.bundle.anatomy_refinements(grid.ids.shape, anatomy_part)
             for layer, mix in self.graft_refinements[0]:
                 _blend_graft_layer(pixels, ids, layer, mix, inputs, color=color)
         if join is not None:
@@ -1396,6 +1628,8 @@ class _Export:
             for start in range(0, size, 64):
                 sl = slice(start, start + 64)
                 opacity = mix[axis[sl, None], axis]
+                if anatomy_part == MALE_ON_FEMALE_PART:
+                    opacity = np.where(ids[sl] != 0, opacity, 0)
                 y, x = np.nonzero(opacity)
                 if not x.size:
                     continue
@@ -1418,7 +1652,10 @@ class _Export:
                 axis = np.minimum(((np.arange(size) + .5) * len(opacity) / size).astype(int), len(opacity) - 1)
                 y, x = field[0]
                 protected = opacity[axis[y], axis[x]] > 0
-            match_internal_join(pixels, field, color=color, protected=protected)
+            if anatomy_part == MALE_ON_FEMALE_PART:
+                match_internal_edge(pixels, field, protected=protected)
+            else:
+                match_internal_join(pixels, field, color=color, protected=protected)
         if anatomy_part == FEMALE_ON_MALE_PART and channel in INTERNAL_CHANNELS:
             if self.fitted_field is None or self.fitted_field[0] != size:
                 coverage = self.bundle.fitted_anatomy_coverage(anatomy_part, grid.ids.shape)
@@ -1457,6 +1694,7 @@ class _Export:
 
     def _anatomy_preset(self, file, label, index, source, *, default=False, anatomy_part="Anatomy"):
         female_cross = anatomy_part == FEMALE_ON_MALE_PART
+        male_cross = anatomy_part == MALE_ON_FEMALE_PART
         part = self.bundle.parts.get(anatomy_part, {})
         if female_cross and part.get("join_recipe") not in {1, FEMALE_ON_MALE_RECIPE}:
             raise ValueError("Run Prepare Forge for the selected Genesis 8.1 Male UV layout with the stock "
@@ -1464,6 +1702,9 @@ class _Export:
         if female_cross and part.get("join_recipe") == 1:
             self.review("Anatomical Elements", label,
                         "Using the older female-for-male fit. Run Prepare Forge for the registered fit.")
+        if male_cross and (part.get("join_recipe"), part.get("mapping")) != (MALE_ON_FEMALE_RECIPE, MALE_GRAFT_MAPPING):
+            raise ValueError("Run Prepare Forge for the selected Genesis 8.1 Female UV layout with the stock "
+                             "Male Genitalia for Female and Genesis 9 Male AE installed.")
         if anatomy_part not in self.bundle.parts:
             if self.source.uv.endswith(" Female"):
                 raise ValueError("No welded female graft lookup. Select a local fit and run Prepare Forge with both stock AE assets indexed.")
@@ -1476,9 +1717,11 @@ class _Export:
             raise ValueError("Invalid Anatomical Elements donor regions")
         if female_cross and set(names.values()) != {"Genitalia", "Body"}:
             raise ValueError("The female-for-male atlas needs both graft and male body donors.")
+        if male_cross and (set(names.values()) != {"Genitalia"} or part.get("rim_body") != "Body"):
+            raise ValueError("The male-for-female atlas needs the stock graft and a female Body rim donor.")
         donors = {slot: source if name == "Genitalia" else self.skin[name] for slot, name in names.items()}
         grid = TransferGrid(uv, ids)
-        join = None if female_cross else self.bundle.anatomy_join(ids.shape)
+        join = None if female_cross else self.bundle.anatomy_join(ids.shape, anatomy_part)
         authored = {name for name, channel in source.channels.items() if has_texture(channel)}
         if "diffuse" not in authored:
             raise ValueError("Anatomical Elements require an authored Base Color map")
@@ -1515,9 +1758,10 @@ class _Export:
         match_skin_lighting(body, surface)
         if authored & OVERLAY_CHANNELS:
             surface.channels.setdefault(OVERLAY_WEIGHT, {})["value"] = 0
-        female = female_cross or self.source.uv.endswith(" Female")
+        female = female_cross or (not male_cross and self.source.uv.endswith(" Female"))
         owner = G9_FEMALE_ANATOMY if female else G9_MALE_ANATOMY
-        name = "Anatomical Elements/" + ("AE - Default.duf" if default else Path(label).name)
+        leaf = ("Male Full Mat.duf" if male_cross else "Full Mat.duf") if default else Path(label).name
+        name = "Anatomical Elements/" + leaf
         asset = self.asset(name)
         controls = [] if owner != G9_MALE_ANATOMY else [
             anim.get("keys", ()) for anim in read_dson(file)["scene"].get("animations", ())
@@ -1542,26 +1786,46 @@ class _Export:
             if controls:
                 self.review("Anatomical Elements", label, "Unsupported male shape switch; the fitted G9 shape is left unchanged.")
             preset = bind_g9_material_hierarchy({owner: preset}, asset_id=asset)
-        self.emit(name, preset, file, category="Anatomical Elements", symbol="AE", description=route)
+        self.emit(name, preset, file, category="Anatomical Elements", symbol="Mat" if default else "AE", description=route,
+                  inherit_source_metadata=not default)
+        # A named preset with the same graft and skin maps is the upgrade path,
+        # even when it also selects a shape or enables native detail.
+        self.anatomy_presets[asset.lstrip("/")] = (
+            default, owner, maps["diffuse"], maps.get("Translucency Color"),
+        )
+
+    def prune_anatomy_fallbacks(self):
+        presets = self.report["presets"]
+        rows = {path: variant for path, variant in self.anatomy_presets.items() if path in presets}
+        named = {v[1:] for v in rows.values() if not v[0]}
+        for path, variant in rows.items():
+            if not variant[0] or variant[1:] not in named:
+                continue
+            file = self.content / path
+            for suffix in (".duf", ".png", ".tip.png"):
+                file.with_suffix(suffix).unlink(missing_ok=True)
+            presets.remove(path)
+            self.report["preset_metadata"].pop(path)
 
     def default_anatomy(self):
-        owner = "Genesis8FemaleGenitalia" if self.source.uv.endswith(" Female") else "G8MGenitalia"
-        scene = self.document.get("scene", {})
-        node = next((n for n in scene.get("nodes", ()) if unquote(n["id"]) == owner), None)
-        if node is None:
+        female = self.source.uv.endswith(" Female")
+        defaults = [("Genesis8FemaleGenitalia" if female else "G8MGenitalia", "Anatomy", "Default")]
+        if female and self.source.generation == "G8.1":
+            defaults.append(("G8MGenitalia", MALE_ON_FEMALE_PART, "Male Default"))
+        nodes = {unquote(n["id"]): n for n in self.document["scene"].get("nodes", ())}
+        for owner, part, label in defaults:
+            if owner in nodes:
+                self.attempt("Anatomical Elements", label, self._default_anatomy, nodes[owner], owner, part, label)
+
+    def _default_anatomy(self, node, owner, part, label):
+        material = extract_surfaces(self.document, owner=owner).get("Genitalia")
+        if material is None or not has_texture(material.channels.get("diffuse", {})):
             return
-
-        def emit():
-            material = extract_surfaces(self.document, owner=owner).get("Genitalia")
-            if material is None or not has_texture(material.channels.get("diffuse", {})):
-                return
-            geometries = {unquote(g["id"]) for g in node.get("geometries", ())}
-            rows = [row for row in scene.get("materials", ())
-                    if unquote(row.get("geometry", "")).removeprefix("#") in geometries]
-            self._validate_variant(self.document, rows, "Anatomy", owner)
-            self._anatomy_preset(self.preset, "Default", 0, material, default=True)
-
-        self.attempt("Anatomical Elements", "Default", emit)
+        geometries = {unquote(g["id"]) for g in node.get("geometries", ())}
+        rows = [row for row in self.document["scene"].get("materials", ())
+                if unquote(row.get("geometry", "")).removeprefix("#") in geometries]
+        self._validate_variant(self.document, rows, part, owner)
+        self._anatomy_preset(self.preset, label, 0, material, default=True, anatomy_part=part)
 
     def _validate_variant(self, doc, rows, part, owner=None):
         scene = doc.get("scene", {})
@@ -1570,19 +1834,23 @@ class _Export:
                            for g in node.get("geometries", ())}
         gender = self.source.uv.rsplit(" ", 1)[1]
         expected = (self.source.generation, gender.casefold())
-        cross = part == FEMALE_ON_MALE_PART
+        cross = _CROSS_GRAFTS.get(part)
         role = "Anatomy" if cross else part if part in {"Lashes", "Tear", "Anatomy"} else "Figure"
         if cross:
+            body_gender, graft_gender, _ = cross
             node = nodes.get(owner, {})
             parent = nodes.get(unquote(node.get("parent", "")).removeprefix("#"), {})
-            if (expected != ("G8.1", "male")
-                    or _variant_target(parent.get("url") or parent.get("id")) != (*expected, "Figure")):
-                raise ValueError("The female-for-male graft preset must target Genesis 8.1 Male.")
+            selection_only = part == MALE_ON_FEMALE_PART and owner is None and not nodes
+            if (expected != ("G8.1", body_gender) or (not selection_only
+                    and _variant_target(parent.get("url") or parent.get("id")) != (*expected, "Figure"))):
+                raise ValueError(f"The {graft_gender}-for-{body_gender} graft preset must target Genesis 8.1 {gender}.")
         stock_assets = set()
 
         def check(reference, target_role):
             target = _variant_target(reference)
-            required = ("G8", "female" if cross else gender.casefold()) if target_role == "Anatomy" else expected
+            required = ("G8", gender.casefold()) if target_role == "Anatomy" else expected
+            if cross and target_role == "Anatomy":
+                required = ("G8", cross[1])
             if target is not None and (target[:2] != required or target[2] != target_role):
                 raise ValueError(f"Variant target {reference} is incompatible with {expected[0]} {gender} ({part})")
             path = unquote(reference or "").partition("#")[0]
@@ -1680,14 +1948,14 @@ class _Export:
             return eye_assignments
         if not authored:
             if cross:
-                raise ValueError("The preset does not explicitly identify the stock female-for-male graft UV.")
+                raise ValueError(f"The preset does not explicitly identify the stock {cross[1]}-for-{cross[0]} graft UV.")
             if role == "Anatomy" and (owner is None or _variant_target(owner) is None):
                 raise ValueError("Anatomical Elements preset does not identify a stock graft UV")
             return  # Selection-only presets inherit the selected source's layout.
         if role == "Figure":
             allowed = {_uv(gender, self.source.uv.startswith("Base 8.1")).casefold()}
         elif role == "Anatomy":
-            asset = G81_FEMALE_AE_FOR_MALE if cross else ANATOMICAL_ASSETS[1 if gender == "Male" else 0]
+            asset = cross[2] if cross else ANATOMICAL_ASSETS[1 if gender == "Male" else 0]
             stock = asset.files[1]
             allowed = {("/" + stock.as_posix() + "#default").casefold()}
         else:
@@ -1749,6 +2017,8 @@ class _Export:
                     _update_channel(donor.channels.setdefault(ch, {}), prop)
                 materials[key] = donor
             parent = Path("Accessories") / part
+            if part == "Tear" and self._stock_accessory(part, materials, label):
+                continue
             if len(planned) > 1:
                 parent /= f"{part} {position}"
             self.accessory(part, materials, file, (parent / Path(label).name).as_posix(), f"{index}_{position}",
@@ -1818,13 +2088,18 @@ class _Export:
         self.layered(file, doc, index, label)
 
     def _variant_channel(self, zone, key, primary, donors, reference, grid, tag):
-        color = key == "diffuse"
+        color = _color(key, primary.channels.get(key, {}))
         original = self.base[zone]
         def sources(group):
             return {slot: (self.image(s, key, color), s.channels.get(key, {}).get("value"))
                     for slot, (_, s) in group.items()}
 
         paths = sources(donors)
+        if key in SSS_VARIANT_CHANNELS and all(path is None for path, _ in paths.values()):
+            value = primary.channels.get(key, {}).get("value")
+            if value is not None and all(other is None or other == value for _, other in paths.values()):
+                return {"value": value}
+            raise ValueError(f"{zone}: conflicting regional values for {key}")
         unchanged = paths == sources(reference)
         if unchanged and key in original.channels:
             prop = original.channels[key]
@@ -1836,7 +2111,7 @@ class _Export:
         if key == "Normal Map" and not any(path for path, _ in paths.values()):
             return {"value": 0, "image_file": None}
         pixels, value, ids = self._project_channel(
-            UBER, zone, key, primary, donors, grid, bake=True,
+            self.source.shader, zone, key, primary, donors, grid, bake=True,
         )
         patch = {"value": value, "image_file": None}
         if pixels is not None:
@@ -1844,21 +2119,60 @@ class _Export:
                 if not self.bundle.parts[zone].get("normal_transform") or not all(path for path, _ in paths.values()):
                     raise ValueError(f"{zone}: variant needs a calibrated normal map on every donor region")
                 pixels = self.bundle.transform_normals(zone, pixels, ids, native_shape=grid.ids.shape)
+                ids = self._repair_skin_gaps(self.source.shader, zone, key, pixels, ids)
             patch["type"] = "color" if color else "float"
             patch["default_image_gamma"] = 0 if color else 1
             patch["image_file"] = self.put(UBER, zone, f"{tag}{key}", pixels, color,
                                            coverage_ids=ids if key != "Normal Map" else None)
         return patch
 
-    def _skin_variant(self, doc, file, label, index, groups, graft_weight=None):
+    def _normal_reset_variant(self, doc, file, label, groups):
+        if self.source.shader != PBR:
+            raise ValueError("The normal-map reset needs a matching PBR Skin base preset")
+        skin = {}
+        for group, rows, owner in groups:
+            self._validate_variant(doc, rows, "Skin", owner)
+            skin.update((name, surface) for name, surface in group.items() if name in SOURCE_SKIN_SURFACES)
+        for name, edit in skin.items():
+            if name not in self.skin or any(not _same_detail_edit(self.skin[name], edit, key)
+                                            for key in edit.channels):
+                raise ValueError(f"{name}: normal-map variant differs from the base skin and needs a verified transfer")
+
+        # Restore the converted detail bindings, not the source UV maps or any color channels.
+        output = {}
+        for zone, material in self.base.items():
+            donors = {zone}
+            if zone == "Head":
+                donors |= {"Face", "Lips", "Ears", "EyeSocket"}
+            elif zone == "Body":
+                donors.add("Torso")
+            keys = set().union(*(skin[name].channels.keys() for name in donors & skin.keys()))
+            if keys:
+                channels = {key: deepcopy(material.channels[key]) for key in sorted(keys & material.channels.keys())}
+                if channels:
+                    output[zone] = SurfaceMaterial(channels=channels, images=material.images)
+        if not output:
+            raise ValueError("No matching converted G9 skin detail bindings to reset")
+        name = self._skin_variant_name(label, "Skin Variants")
+        preset = build_g9_material_preset(output, {zone: zone for zone in output},
+                                          asset_id=self.asset(name), shader_url=None)
+        self.emit(name, preset, file, category="Skin Variant", symbol="SKIN", description=self.source.shader)
+
+    @staticmethod
+    def _skin_variant_name(label, folder):
+        parts = Path(label).parts
+        renderer_at = next((i + 1 for i, part in enumerate(parts) if part.casefold() == "iray"), 0)
+        return (Path(folder) / Path(*parts[renderer_at:])).as_posix()
+
+    def _skin_variant(self, doc, file, label, index, groups, graft_settings=None):
         patched = dict(self.skin)
         edits = {}
+        supported = PBR_VARIANT_CHANNELS if self.source.shader == PBR else IRAY_VARIANT_CHANNELS
         for group, rows, owner in groups:
             self._validate_variant(doc, rows, "Skin", owner)
             for name, override in group.items():
                 donor = deepcopy(self.skin[name])
-                allowed = IRAY_VARIANT_CHANNELS if self.source.shader == UBER else {"diffuse"}
-                keys = override.channels.keys() & allowed
+                keys = override.channels.keys() & supported
                 for key in keys:
                     prop = deepcopy(override.channels[key])
                     if prop.get("image"):
@@ -1890,45 +2204,173 @@ class _Export:
             channels = {}
             if keys & OVERLAY_CHANNELS:
                 channels.update(self._overlay_patches(zone, donors, grid, f"Variant{index}_"))
-            for key in sorted(keys - OVERLAY_CHANNELS):
+            for key in sorted(keys & MAKEUP_SWITCHES):
+                values = {patched[name].channels[key].get("value") for name in related if key in edits.get(name, ())}
+                if len(values) != 1 or type(next(iter(values))) is not bool:
+                    raise ValueError(f"{zone}: conflicting regional makeup switches for {key}")
+                channels[key] = {"value": values.pop()}
+            for key in sorted(keys - OVERLAY_CHANNELS - MAKEUP_SWITCHES):
                 channels[key] = self._variant_channel(zone, key, patched[primary], donors, reference, grid,
                                                       f"Variant{index}_")
             output[zone] = SurfaceMaterial(channels=channels, slots={"diffuse": "diffuse"})
-        parts = Path(label).parts
-        renderer_at = next((i + 1 for i, part in enumerate(parts) if part.casefold() == "iray"), 0)
-        name = (Path("Skin Variants") / Path(*parts[renderer_at:])).as_posix()
+        makeup = any(keys & MAKEUP_CHANNELS for keys in edits.values())
+        name = self._skin_variant_name(label, "Makeup" if makeup else "Skin Variants")
         asset = self.asset(name)
         preset = build_g9_material_preset(output, {z:z for z in output}, asset_id=asset, shader_url=None)
-        if graft_weight is not None:
+        if graft_settings:
             owner = G9_FEMALE_ANATOMY if self.source.uv.endswith(" Female") else G9_MALE_ANATOMY
-            graft = SurfaceMaterial(channels={"Translucency Weight": {"value": graft_weight}})
+            graft = SurfaceMaterial(channels=graft_settings)
             patch = build_g9_material_preset({"Genitalia": graft}, {"Genitalia": "Genitalia"},
                                             asset_id=asset, shader_url=None)
             preset = bind_g9_material_hierarchy({G9_FIGURE: preset, owner: patch}, asset_id=asset)
         self.emit(name, preset, file, category="Skin Variant", symbol="SKIN", description=self.source.shader)
 
+    def _variant_anatomy_part(self, doc, rows, owner):
+        if self.source.generation != "G8.1":
+            return "Anatomy"
+        target = _variant_target(owner)
+        if self.source.uv.endswith(" Male") and target == ("G8", "female", "Anatomy"):
+            return FEMALE_ON_MALE_PART
+        if not self.source.uv.endswith(" Female"):
+            return "Anatomy"
+        if target == ("G8", "male", "Anatomy"):
+            return MALE_ON_FEMALE_PART
+        if owner is None:
+            expected = ("/" + G81_MALE_AE_FOR_FEMALE.files[1].as_posix() + "#default").casefold()
+            if any(unquote(row.get("uv_set") or "").casefold() == expected for row in rows):
+                return MALE_ON_FEMALE_PART
+            for anim in doc["scene"].get("animations", ()):
+                url, keys = unquote(anim.get("url") or "").casefold(), anim.get("keys", ())
+                if (url == "name://@selection#materials/genitalia:?uv_set" and len(keys) == 1
+                        and len(keys[0]) == 2 and keys[0][0] == 0 and isinstance(keys[0][1], str)
+                        and unquote(keys[0][1]).casefold() == expected):
+                    return MALE_ON_FEMALE_PART
+        return "Anatomy"
+
+    def _find_fitted_wearables(self, product):
+        if product is None:
+            return
+        for path, label in product.variant_labels:
+            if "materials" in (segment.casefold() for segment in Path(label).parts[:-1]):
+                continue
+            if not any(word in path.stem.casefold() for word in ("beard", "brow")):
+                continue
+            try:
+                for name, surfaces in head_wearable_owners(label, read_dson(path)).items():
+                    self.fitted_wearables.setdefault(name, []).append((path, label, surfaces))
+            except _EXPORT_ERRORS:
+                continue
+
+    def _fitted_attachment_variant(self, doc, file, label, groups):
+        if len(groups) != 1:
+            return False
+        group, _, owner = groups[0]
+        if not group or not owner:
+            return False
+        category = _head_wearable_role(owner, group)
+        if category is None or any(_shader(material) != UBER for material in group.values()):
+            return False
+        wearables = self.fitted_wearables.get(owner, ())
+        supported = len(wearables) == 1 and {name.casefold() for name in group} <= wearables[0][2]
+        if len(group) > 1 and not supported:
+            return False
+        nodes = {unquote(row["id"]): row for row in doc["scene"].get("nodes", ())}
+        node = nodes.get(owner, {})
+        parent = nodes.get(unquote(node.get("parent", "")).removeprefix("#"), {})
+        reference = parent.get("url", "")
+        try:
+            expected = (self.source.generation, self.source.uv.rsplit(" ", 1)[1].casefold(), "Figure")
+            if not reference or _variant_target(reference) != expected:
+                return False
+        except ValueError:
+            return False
+        if unquote(node.get("url", "")).rstrip(":") != f"name://@selection/{owner}":
+            return False
+        if not self.include_attachment_materials:
+            self.review("Fitted Attachments", label, "Excluded from the materials-only export.")
+            return True
+
+        def rebase(url):
+            source = self.path(url)
+            with source.open("rb") as stream:
+                fingerprint = hashlib.file_digest(stream, "sha256").hexdigest()
+            destination = self.textures / "Fitted Attachments" / (fingerprint[:24] + source.suffix.lower())
+            destination.parent.mkdir(exist_ok=True)
+            if not destination.exists():
+                shutil.copyfile(source, destination)
+            return "/" + destination.relative_to(self.content).as_posix()
+
+        def rebase_images(value):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if key == "url":
+                        value[key] = rebase(child)
+                    else:
+                        rebase_images(child)
+            elif isinstance(value, list):
+                for child in value:
+                    rebase_images(child)
+
+        surfaces = {}
+        for surface_name, material in group.items():
+            channels = {key: deepcopy(prop) for key, prop in material.channels.items()
+                        if key in {"diffuse", "Cutout Opacity"}}
+            images = {}
+            for prop in channels.values():
+                if prop.get("image_file"):
+                    prop["image_file"] = rebase(prop["image_file"])
+                if ref := prop.get("image"):
+                    key = unquote(ref.removeprefix("#"))
+                    images[key] = deepcopy(material.images[key])
+                    rebase_images(images[key])
+            if not channels:
+                return False
+            surfaces[surface_name] = SurfaceMaterial(channels=channels, slots=material.slots, images=images)
+        name = (Path("Fitted Attachments") / owner / Path(label).name).as_posix()
+        preset = build_g9_material_preset(surfaces, {name: name for name in surfaces},
+                                          asset_id=self.asset(name), shader_url=None)
+        if supported:
+            preset = bind_g9_material_hierarchy({owner: preset}, asset_id=self.asset(name),
+                                               fitted_owners=frozenset({owner}))
+            self.review("Fitted Attachments", label, f"Fit {wearables[0][1]} to Genesis 9 in DAZ and select Genesis 9. "
+                        f"The hierarchical preset targets {owner} with its original UVs.")
+        else:
+            self.review("Fitted Attachments", label, f"Select the fitted {owner} attachment itself. Keeps its original UVs.")
+        self.emit(name, preset, file, category=category, symbol="MAT", description="Original fitted attachment")
+        if supported:
+            path, label, _ = wearables[0]
+            row = self.report.setdefault("fitted_materials", {}).setdefault(owner, {
+                "source": str(path), "label": label, "role": category, "presets": [],
+            })
+            row["presets"].append(self.report["presets"][-1])
+        return True
+
+
     def _material_variant(self, doc, file, label, index):
         groups = list(self._variant_materials(doc))
+        if any(_is_pbr_normal_reset(group) for group, _, _ in groups) and all(
+            surface.channels.keys() <= NATIVE_DETAIL_CHANNELS
+            for group, _, _ in groups for surface in group.values()
+        ):
+            self._normal_reset_variant(doc, file, label, groups)
+            return
         if self._head_wearable_variant(file, label, groups):
             return
         grafts = [(group, rows, owner) for group, rows, owner in groups if group.keys() == {"Genitalia"}
                   and has_texture(group["Genitalia"].channels.get("diffuse", {}))]
         for group, rows, owner in grafts:
-            part = FEMALE_ON_MALE_PART if (self.source.generation == "G8.1"
-                and self.source.uv.endswith(" Male") and _variant_target(owner) == ("G8", "female", "Anatomy")) else "Anatomy"
+            part = self._variant_anatomy_part(doc, rows, owner)
             self._validate_variant(doc, rows, part, owner)
             self._anatomy_preset(file, label, index, group["Genitalia"], anatomy_part=part)
         if grafts:
             groups = [entry for entry in groups if entry not in grafts]
             if not groups:
                 return
-        allowed = {"Face", "Head", "Lips", "Ears", "EyeSocket", "Body", "Torso", "Arms", "Legs",
-                   "Fingernails", "Toenails"}
-        skin = [(group, rows, owner) for group, rows, owner in groups if group and set(group) <= allowed
+        skin = [(group, rows, owner) for group, rows, owner in groups if group and group.keys() <= SOURCE_SKIN_SURFACES
                 and set(group) <= self.skin.keys()
                 and all(_shader(patch) in {None, self.source.shader} for patch in group.values())]
         if skin:
-            graft_weight = None
+            graft_settings = None
             handled = list(skin)
             if any("/Anatomical Elements/" in path for path in self.report["presets"]):
                 for entry in groups:
@@ -1937,23 +2379,28 @@ class _Export:
                         continue
                     channels = group["Genitalia"].channels
                     value = channels.get("Translucency Weight", {}).get("value")
-                    if channels.keys() == {"Translucency Weight"} and type(value) in (int, float) and 0 <= value <= 1:
+                    scalar_sss = (self.source.shader == PBR and channels and channels.keys() <= SSS_VARIANT_CHANNELS
+                                  and all("value" in prop and not has_texture(prop) for prop in channels.values()))
+                    weight_only = channels.keys() == {"Translucency Weight"} and type(value) in (int, float) and 0 <= value <= 1
+                    if scalar_sss or weight_only:
                         try:
                             self._validate_variant(doc, rows, "Anatomy", owner)
                         except ValueError:
                             continue
-                        graft_weight = value
+                        graft_settings = {key: {"value": prop["value"]} for key, prop in channels.items()}
                         handled.append(entry)
                         break
-            self._skin_variant(doc, file, label, index, skin, graft_weight)
+            self._skin_variant(doc, file, label, index, skin, graft_settings)
             skipped = sorted({surface for group, rows, owner in groups
                               if (group, rows, owner) not in handled for surface in group})
             if skipped:
-                self.review(UBER, label, "Converted skin only; unsupported separate surfaces: " + ", ".join(skipped))
+                self.review(self.source.shader, label, "Converted skin only; unsupported separate surfaces: " + ", ".join(skipped))
             return
-        self._accessory_variant(doc, file, label, index)
+        if not self._fitted_attachment_variant(doc, file, label, groups):
+            self._accessory_variant(doc, file, label, index)
 
     def variants(self, variants_folder, product=None, product_roots=(), progress=lambda message: None):
+        self._find_fitted_wearables(product)
         if product is not None:
             if self.include_head_wearables:
                 self.head_wearables = discover_head_wearables(product, self.libraries)
@@ -2001,7 +2448,7 @@ def convert_character(
     preset_folders: tuple[str, ...] = (), texture_folder: str = "", skin_label: str = "",
     skin_only: bool = False, check_cancel=no_cancel,
     batch_textures: BatchSkinTextures | None = None, alternate_transfers: PreparedTransfer = None,
-    max_texture_quality: bool = False,
+    max_texture_quality: bool = False, include_attachment_materials: bool = True,
 ) -> ConversionResult:
     """Write a private archive and editable review report; never write into a source library."""
     check_cancel()
@@ -2061,7 +2508,7 @@ def convert_character(
         exporter = _Export(source, doc, preset, bundle, daz_library, stage / "Content", title, source_roots,
                            preset_folders=preset_folders, texture_folder=texture_folder, skin_label=skin_label,
                            batch_textures=batch_textures, check_cancel=check_cancel,
-                           max_texture_quality=max_texture_quality)
+                           max_texture_quality=max_texture_quality, include_attachment_materials=include_attachment_materials)
         exporter.alternate_transfers = alternate_transfers
         exporter.include_head_wearables = not build_archive
         exporter.report["requested_routes"] = list(routes)
@@ -2095,11 +2542,12 @@ def convert_character(
             if extra_groups or source.hierarchical:
                 exporter.review("Accessories", "Figure and fittings",
                                 "Shape, shell and graft geometry are not transferred. Fit native G9 accessories before applying their presets.")
-            exporter.default_accessories()
+            exporter.default_accessories(product)
             check_cancel()
             exporter.default_anatomy()
             progress("Checking material variants")
             exporter.variants(variants_folder, product, product_roots, progress)
+            exporter.prune_anatomy_fallbacks()
         check_cancel()
         report = stage / "Review.json"
         report.write_text(json.dumps(exporter.report, indent=2) + "\n", encoding="utf-8")

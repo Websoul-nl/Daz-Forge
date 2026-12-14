@@ -546,6 +546,70 @@ def test_dsx_uses_bundled_transfer_and_only_exports_declared_variants(trial, mon
     assert any("PBR.duf" in row["target"] for row in report["review"])
 
 
+@pytest.mark.parametrize("matches_base", [True, False])
+def test_dsx_exports_authored_normal_reset_as_skin_only(trial, matches_base):
+    presets, library, transfer, out = trial
+    base = read_dson(presets / "PBR.duf")
+    surfaces = extract_surfaces(base)
+    detail = {
+        "Bump Strength": {"value": 2, "image_file": None},
+        "Normal Map": {"value": 1, "image_file": "/Runtime/Textures/SourceNormal.jpg"},
+        "Detail Enable": {"type": "bool", "value": True},
+        "Detail Normal Map": {"value": 1, "image_file": "/Runtime/Textures/SourceMicroNormal.jpg"},
+    }
+    for surface in surfaces.values():
+        surface.channels.update(detail)
+    full = build_g9_material_preset(surfaces, {zone: zone for zone in surfaces}, asset_id="/People/PBR.duf")
+    for row in full["scene"]["materials"]:
+        row["uv_set"] = base["scene"]["materials"][0]["uv_set"]
+    (presets / "PBR.duf").write_text(json.dumps(full))
+
+    edits = dict(detail)
+    if not matches_base:
+        edits["Detail Normal Map"] = {"value": 1, "image_file": "/Runtime/Textures/DifferentMicroNormal.jpg"}
+    reset_surfaces = dict.fromkeys(surfaces, SurfaceMaterial(channels=edits))
+    reset = build_g9_material_preset(reset_surfaces, {zone: zone for zone in surfaces},
+                                     asset_id="/People/Iray/Normal Maps Default.duf")
+    reset_path = presets / "Iray/Normal Maps Default.duf"
+    reset_path.parent.mkdir()
+    reset_path.write_text(json.dumps(reset))
+    manifest = library / "Runtime/Support/Normals.dsx"
+    manifest.parent.mkdir()
+    manifest.write_text("""<ContentDBInstall><Products><Product VALUE="Normals">
+        <Assets><Asset VALUE="People/PBR.duf"/><Asset VALUE="People/Iray/Normal Maps Default.duf"/></Assets>
+        </Product></Products></ContentDBInstall>""")
+    product = load_character_product(manifest)
+    assert [row.path.name for row in product.skins] == ["PBR.duf"]
+    assert product.variants == (reset_path,)
+
+    result = convert_character(presets / "PBR.duf", library, transfer, out, character_name="Normals",
+                               character_product=product, build_archive=matches_base)
+    report = read_dson(result.report)
+    if not matches_base:
+        assert len(result.presets) == 1
+        assert any("differs from the base skin" in entry["reason"] for entry in report["review"])
+        return
+    base_preset, reset_preset = result.presets
+    assert reset_preset.endswith("/Skin Variants/Normal Maps Default.duf")
+    with ZipFile(result.archive) as archive:
+        assert "Content/" + reset_preset in archive.namelist()
+    new = read_dson(result.folder / "Content" / reset_preset)
+    assert not new["scene"].get("materials")
+    base_skin = extract_surfaces(read_dson(result.folder / "Content" / base_preset))
+    converted = extract_surfaces(new)
+    assert converted.keys() == {"Head", "Body", "Arms", "Legs"}
+    for zone, material in converted.items():
+        assert material.channels.keys() == detail.keys()
+        assert material.channels["Normal Map"]["image_file"] is None
+        assert material.channels["Bump Strength"]["value"] == 0
+        assert material.channels["Detail Enable"]["value"] is True
+        normal = material.images[material.channels["Detail Normal Map"]["image"][1:]]["map"][0]["url"]
+        assert normal == base_skin[zone].channels["Detail Normal Map"]["image_file"]
+        assert "/Genesis9/Base/Skin_Details/" in normal
+    assert report["preset_metadata"][reset_preset]["category"] == "Skin Variant"
+    assert report["preset_metadata"][reset_preset]["source"] == str(reset_path)
+
+
 def test_transfer_discovery_accepts_old_and_new_paths_and_prefers_new(trial):
     _, _, transfer, _ = trial
     source = SkinSource("G8", "Base Male", UBER, None, False)

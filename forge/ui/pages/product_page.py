@@ -61,6 +61,7 @@ class ProductWorker(QObject):
 
 class ProductPage(QWidget):
     busy_changed = Signal(bool)
+    source_folder_selected = Signal(str)
 
     def __init__(
         self,
@@ -107,7 +108,10 @@ class ProductPage(QWidget):
         layout.addWidget(scroll, 1)
         content.addWidget(heading("Full Product"))
 
-        self.source_picker = SourcePicker(PRODUCT_SOURCE, self.set_source, busy=self.is_running)
+        self.source_picker = SourcePicker(
+            PRODUCT_SOURCE, self.set_source, busy=self.is_running,
+            initial_folder=lambda: self._settings().last_product_folder,
+        )
         self.source_label = self.source_picker.label
         self.browse_button = self.source_picker.browse
         self.inspect_button = QPushButton("Inspect Again")
@@ -316,6 +320,8 @@ class ProductPage(QWidget):
         self.source_picker.show_source(source)
         self.inspect_button.show()
         self.footer.show()
+        if source.is_file():
+            self.source_folder_selected.emit(str(source.parent))
         self.inspect_source()
         return True
 
@@ -378,13 +384,17 @@ class ProductPage(QWidget):
         self._remember_edits()
         self._clear_inspection()
         source = self._source
-        libraries = tuple(Path(root).expanduser() for root in self._settings().effective_libraries)
+        settings = self._settings()
+        libraries = tuple(Path(root).expanduser() for root in settings.effective_libraries)
+        cloud = settings.daz_connection.cloud_content if settings.daz_connection else ""
+        catalog = {"cloud_content": Path(cloud)} if cloud else {}
         stop = Cancellation()
         self._start(
             "Inspection", "Inspecting product...",
             lambda progress, notify: self._workflow.inspect_product(
                 source, libraries=libraries, progress=progress,
                 control=ScanControl(notify=notify, cancelled=stop.requested),
+                **catalog,
             ),
             stop=stop,
         )
@@ -551,11 +561,12 @@ class ProductPage(QWidget):
         preview = getattr(self._workflow, "preview_install_identities", None)
         if preview is None:
             return
-        if not self._ready_tasks() or not self.name_edit.text().strip():
+        tasks = self._ready_tasks()
+        if not tasks or not self.name_edit.text().strip():
             self.install_preview.clear()
             return
         try:
-            items = preview(self.inspection, self._request(), self._token_registry_path)
+            items = preview(self.inspection, replace(self._request(), tasks=tasks), self._token_registry_path)
         except (OSError, ValueError) as exc:
             self.install_preview.setText(str(exc))
             return
@@ -573,8 +584,11 @@ class ProductPage(QWidget):
         inspection = self.inspection
         request = self._request()
         output = self._output_path()
-        g9_library = find_g9_library(self._settings().effective_libraries) if "skin" in request.tasks else None
+        settings = self._settings()
+        g9_library = find_g9_library(settings.effective_libraries) if "skin" in request.tasks else None
         prepared_transfer = self._prepared_transfer() if "skin" in request.tasks else None
+        studio_options = ({"studio": Path(settings.daz_connection.profile.executable)}
+                          if "skin" in request.tasks and settings.daz_connection else {})
         self._clear_result()
         stop = Cancellation()
         self._start(
@@ -582,7 +596,7 @@ class ProductPage(QWidget):
             lambda progress, _: self._workflow.export_product(
                 inspection, request, output_dir=output, g9_library=g9_library,
                 token_registry_path=self._token_registry_path, progress=progress, prepared_transfer=prepared_transfer,
-                control=ScanControl(cancelled=stop.requested),
+                control=ScanControl(cancelled=stop.requested), **studio_options,
             ),
             stop=stop,
         )

@@ -496,6 +496,7 @@ class CharacterConversionPage(QWidget):
             "character_name": self.name.text().strip(), "confirmed_uv": self._confirmed_uv(),
             "include_pbr": self.source.shader != PBR and self.include_pbr.isChecked(),
             "max_texture_quality": self.max_texture_quality.isChecked(),
+            "include_attachment_materials": False,
             "variants_folder": Path(variant_path) if variant_path else None,
             "character_product": self.product,
             "alternate_transfers": self._prepared_transfer(),

@@ -15,7 +15,8 @@
         App.delayedExit(1);
         return;
     }
-    out.write(JSON.stringify({libraries: roots, assets: assets}));
+    var cloud = typeof content.getCloudContentDirectoryPath === "function" ? content.getCloudContentDirectoryPath() : "";
+    out.write(JSON.stringify({libraries: roots, assets: assets, cloudContent: cloud}));
     out.close();
     App.delayedExit();
 }());

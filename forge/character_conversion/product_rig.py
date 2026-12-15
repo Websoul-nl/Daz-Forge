@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
 from forge.library_setup import G9_GEOMETRY
+from forge.character_conversion.reviewed_body_rig import stock_body_bones
 from forge.material_converter.pbr_presets import read_dson
 
 
@@ -60,7 +61,7 @@ CAPTURE_RIG = """
 _FACE = {"l_eye": "lEye", "r_eye": "rEye", "lowerjaw": "lowerJaw"}
 
 
-def joint_formulas(measurement, master, available):
+def joint_formulas(measurement, master, available, *, exclude=()):
     """Use fitted minus evaluated, not fitted minus stock (proportions already contribute)."""
     before, fitted = measurement["before"], measurement["fitted"]
     donor = measurement.get("source", {})
@@ -69,6 +70,8 @@ def joint_formulas(measurement, master, available):
         adjusted = fitted[bone]
         asset = adjusted["asset"]
         if asset not in available or baseline["asset"] != asset or not re.fullmatch(r"\w+", bone, re.ASCII):
+            continue
+        if bone in exclude:
             continue
         shift = [0.0, 0.0, 0.0]
         other = donor.get(_FACE.get(bone))
@@ -111,7 +114,10 @@ def install_joint_formulas(content, details, base_library, measurement):
     doc = read_dson(destination)
     control, = [row for row in doc["modifier_library"] if row["id"] == master]
     stock = read_dson(base_library / G9_GEOMETRY)
-    formulas, bones, face = joint_formulas(measurement, master, {n["id"] for n in stock["node_library"]})
+    # The verified body fit is already driven by the independent dials.
+    exclude = stock_body_bones(stock) if "body_rig" in details else ()
+    formulas, bones, face = joint_formulas(measurement, master, {n["id"] for n in stock["node_library"]},
+                                          exclude=exclude)
     existing = {row["output"] for row in control["formulas"]}
     if any(row["output"] in existing for row in formulas):
         raise ValueError("This master already drives the fitted joint channels.")

@@ -144,25 +144,83 @@ existing primary head/body and whole-actor routes in place.
    to the expected weights. `Capture plan.json` maps each state to the capture
    file to use as `source_capture` in the whole-fit worker (`source_node` is
    `source`, `guide_node` is `guide`). Fit each state against its own guide.
-   Check topology, edge/triangle distortion, and new contacts, then round-trip
-   the exported states on a clean G9. Do not treat a combined shape as an
-   unverified sum of separately fitted dials.
+   Use these state fits as references to refine a single shared foundation and
+   set of dials. Check topology, edge/triangle distortion, and new contacts for
+   the composed states, then round-trip the exported states on a clean G9.
 3. Register a validated local record with the same command and the additional
    `--reviewed-deltas`, `--validation`, and `--calibration-root` options. The
    calibration root is the `shape-calibration` directory beside Forge's token
    registry. The NPZ contains float XYZ arrays in G9 stock vertex order and
    centimeters: `foundation` is fitted Neutral minus stock; `dial.<source-id>`
-   is the fitted independent state minus fitted Neutral; each `preset.<id>`
-   from `capture_states` is the fitted combined state minus stock. Validation
+   is the verified independent dial; optional `foundation.dial.<source-id>`
+   arrays refine that same dial only on the common foundation. Each
+   `preset.<id>` from `capture_states` is the verified sum of the shared
+   foundation and the weighted dials (including their foundation refinements). Validation
    JSON records `inputs` (from `plan.inputs`), `target_sha256`, `fit_sha256`,
    and `states`. State keys include `reset`, each dial, and each apply preset;
    each records `native_error_mm`, `new_contacts`, `bad_edges`, and `bad_triangles`.
 
 The registered files are keyed by figure profile and installed manifest hash.
 Forge checks the exact source morphs/presets, stock meshes, NPZ, and validation
-record before publishing. Combinations keep the artist's weights, with a hidden
-preset-specific delta to reproduce each independently reviewed fit. These are
+record before publishing. Combinations keep the artist's weights with no
+preset-specific deltas. A nonzero common foundation is shown as a Fit Base
+slider. At zero, standalone dials operate on stock G9 without the shared fit.
+Earlier records that used hidden corrections need a
+new shared-fit review before export. These are
 static shapes, not automatic conversions of expressions, JCMs, bone rigging,
 or grafts. Apply presets replace the previously applied Forge shape on that
 product; arbitrary stacks and partial resets are not guaranteed. No fit records,
 vendor mesh assets, or personal prep scenes should be bundled with the installer.
+
+## Mouth Clearance Review
+
+Use the optional oral review on a staged product, before adding a correction
+to its local `fit.json`. `capture_oral_poses` in
+`forge.character_conversion.oral_clearance` loads stock G9 and the staged
+presets in a disposable Studio instance. Supply sequential states with a
+unique `name`, an `angle` from 0, 10, 20, and 30 degrees, an optional staged
+`preset` path to start each variant, and optional `raise` dial IDs for the
+shared-slider path. Capture stock at 0 and 20 degrees before applying presets.
+Use the same states, Studio version, and libraries for baseline and candidate.
+
+Group the snapshots by preset state ID and angle for `review_pose_matrix`,
+with `neutral` and `shared_full` cases. The review requires evaluated SubD 1
+meshes and actual follower rotation. At front and 25 degrees left and right,
+it measures teeth or gums in front of skin separately from teeth visible in the
+opening. Neutral and Half-raised versus Full must match within 0.001 mm.
+The exporter rejects incomplete reviews, appreciable clipping, or missing
+teeth in an open pose. It also checks the Genesis 9 Mouth geometry hash.
+
+Store the review under `mouth_fit` with schema `daz-forge-mouth-clearance/1`,
+the `mouth_sha256`, reviewed `setback_cm`, and optional `lower_jaw` origin and
+endpoint deltas in centimeters by shared foundation or refinement dial.
+Forge emits a hidden paired Auto Follow morph and optional jaw links. Existing
+presets and visible dials are unchanged. This check is for reviewed poses,
+not a blanket guarantee for expression morphs or arbitrary stacked shapes.
+
+## Shared Body Rig Review
+
+The optional `body_rig` record uses schema `daz-forge-reviewed-body-rig/1`.
+Measure DAZ Studio's **Adjust Rigging to Shape** centers and endpoints on
+neutral, the Fit Base, each component alone and on the Fit Base, and each
+authored combination. Store the additive XYZ deltas in centimeters under
+`drivers`, keyed by the existing shared foundation, dial, or refinement.
+The links move joint centers and endpoints only. They never alter skin
+weights, orientations, or descendants of the head, so a separate mouth fit
+is preserved.
+
+Load the generated support asset on a clean G9. Compare each preset's joint
+positions and posed vertices with the directly evaluated DAZ rig fit.
+Record `joint_error_mm` and `posed_mesh_error_mm` under `metrics.poses` for
+each apply state and `shared_full`. Also record `neutral_error_mm`,
+`rest_mesh_error_mm`, `jaw_error_mm`, and `shared_full_error_mm`. Forge
+omits invalid rig data without dropping otherwise reviewed shapes or an
+approved mouth correction. Original JCMs and expression fits remain separate.
+
+On character export, Forge also measures the body fit automatically once
+it has exported valid Genesis 9 shapes. It checks independent Head, Body,
+and Proportions controls and their combined character pose, or checks the
+packaged shaping presets when there is no reviewed rig. If the measured
+fit cannot be reproduced, Forge leaves the new rig out, retains the shape
+and materials, and records the reason in `Review.json`. This step does not
+create missing morphs or convert JCMs.

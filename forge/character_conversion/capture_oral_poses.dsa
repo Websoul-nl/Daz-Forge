@@ -1,0 +1,84 @@
+(function () {
+    if (!/^ForgeHeadWear_[a-f0-9]{32}$/.test(App.instanceName())) return;
+    var file = new DzFile(App.scriptArgs[0]), result = {states: {}, studio: String(App.longVersionString)};
+    function check(ok, why) { if (!ok) throw new Error(why); }
+    function vector(p) { return [p.x, p.y, p.z]; }
+    try {
+        check(file.open(DzFile.ReadOnly), "Cannot read mouth pose plan");
+        var plan = JSON.parse(file.read());
+        file.close();
+        var mgr = App.getContentMgr();
+        mgr.setContentDirectories([plan.stage, plan.stock], false);
+        check(mgr.openFile(plan.figure, true), "Cannot load Genesis 9");
+        var fig = Scene.findNodeByLabel("Genesis 9"), ff = Scene.findNodeByLabel("Genesis 9 Mouth");
+        check(fig && ff && ff.getFollowTarget() === fig, "Wrong Genesis 9 mouth follower");
+        var obj = fig.getObject(), fm = ff.getObject();
+        var jaw = fig.findBone("lowerjaw"), fj = ff.findBone("lowerjaw");
+        check(jaw && fj, "Missing lower jaw");
+        [obj, fm].forEach(function (o) {
+            var s = o.getCurrentShape();
+            s.getLODControl().setValue(1);
+            s.getSubDLevelControl().setValue(1);
+            s.getSubDRenderLevelControl().setValue(1);
+        });
+        function snapshot(n, o, count, materials) {
+            var mesh = o.getCachedGeom(), shape = o.getCurrentShape();
+            check(mesh, "Missing evaluated geometry for " + n.name);
+            if (mesh.getNumVertices() === count && shape.isSubDivisionActive()) {
+                // In a background run the cache can contain only the deformed cage.
+                shape.subDMesh(mesh, false);
+                mesh = o.getCachedGeom();
+            }
+            var vertices = [], used = {}, facets = [], names = [];
+            function index(i) {
+                if (i < 0) return -1;
+                if (used[i] === undefined) {
+                    used[i] = vertices.length;
+                    vertices.push(vector(mesh.getVertex(i)));
+                }
+                return used[i];
+            }
+            for (var i = 0; i < mesh.getNumMaterialGroups(); i++) names.push(mesh.getMaterialGroup(i).getName());
+            for (var i = 0; i < mesh.getNumFacets(); i++) {
+                var f = mesh.getFacet(i);
+                if (materials.indexOf(names[f.materialIndex]) === -1) continue;
+                facets.push([f.materialIndex, index(f.vertIdx1), index(f.vertIdx2), index(f.vertIdx3), index(f.vertIdx4)]);
+            }
+            return {vertices: vertices, facets: facets, materials: names, evaluatedCount: mesh.getNumVertices()};
+        }
+        plan.states.forEach(function (state) {
+            result.phase = state.name;
+            if (state.preset) {
+                Scene.selectAllNodes(false);
+                Scene.setPrimarySelection(fig);
+                check(mgr.openFile(state.preset, true), "Cannot apply " + state.preset);
+            }
+            (state.raise || []).forEach(function (id) {
+                var mod = obj.findModifier(id);
+                check(mod, "Missing shared dial " + id);
+                mod.getValueControl().setValue(1);
+            });
+            jaw.getXRotControl().setValue(state.angle);
+            for (var i = 0; i < 3; i++) {
+                Scene.update();
+                processEvents();
+                fig.update(false);
+                ff.update(false);
+                obj.forceCacheUpdate(fig, false);
+                fm.forceCacheUpdate(ff, false);
+            }
+            var follower = fm.findModifier(plan.correction), morphs = {};
+            if (follower) morphs[plan.correction] = [follower.getValueControl().getValue()];
+            result.states[state.name] = {
+                angle: [jaw.getXRotControl().getValue()], followerMorphs: morphs,
+                info: [null, null, null, null, fj.getWSRot().x, ff.getFollowTarget() === fig],
+                body: snapshot(fig, obj, 25182, ["Head", "Mouth Cavity"]),
+                mouth: snapshot(ff, fm, 5079, ["Mouth", "Teeth"]),
+            };
+        });
+        delete result.phase;
+    } catch (e) { result.error = String(e); }
+    var out = new DzFile(App.scriptArgs[1]);
+    if (out.open(DzFile.WriteOnly)) { out.write(JSON.stringify(result)); out.close(); }
+    App.delayedExit(result.error ? 1 : 0);
+}());

@@ -12,6 +12,7 @@ from forge import product_workflow
 from forge.analyzer.installed import Declaration
 from forge.analyzer.support import SupportAssetHint, parse_support_metadata
 from forge.character_conversion.figure_profiles import FIGURE_PROFILES
+from forge.character_conversion.oral_fit import G9_MOUTH
 from forge.character_conversion.preset_shape_export import integrate_preset_shapes, preset_state_key
 from forge.character_conversion.preset_shape_plan import discover_shape_plan, file_digest
 from forge.character_conversion.review_preset_shapes import save_reviewed_fit
@@ -118,18 +119,23 @@ def test_alternate_owner_requires_identical_stock_geometry(project):
     assert "No controls belong" in plan.rejected[FULL]
 
 
-def _record(project, tmp_path):
+def _record(project, tmp_path, *, refine=False):
     product, profile, library, target = project
     ignored = {"StockNavel": "Excluded after neutral fit review."}
     plan = discover_shape_plan(product, profile, (library, target), ignored_controls=ignored)
     foundation, one, two = (np.full((4, 3), value) for value in (.1, .2, .3))
     states = {"foundation": foundation, "dial.big pebble": one, "dial.lil pebble": two,
-              preset_state_key(FULL): foundation + .7 * one + two + .001,
+              preset_state_key(FULL): foundation + .7 * one + two,
               preset_state_key(SOFT): foundation + .25 * one + .6 * two}
+    if refine:
+        fit = np.full((4, 3), .05)
+        states["foundation.dial.big pebble"] = fit
+        states[preset_state_key(FULL)] += .7 * fit
+        states[preset_state_key(SOFT)] += .25 * fit
     archive = tmp_path / "reviewed.npz"
     np.savez(archive, **states)
     metrics = {"native_error_mm": .0002, "new_contacts": 0, "bad_edges": 0, "bad_triangles": 0}
-    validation = {key: metrics for key in {*states, "reset"} - {"foundation"}}
+    validation = {key: metrics for key in {*states, "reset"} if not key.startswith("foundation")}
     root = tmp_path / "shape-calibration"
     review = {"target_sha256": file_digest(target / G9_GEOMETRY), "ignored_controls": ignored}
     recipe = save_reviewed_fit(root, product, profile, plan, review, archive, validation, target)
@@ -149,8 +155,15 @@ def test_compiles_reviewed_variants_and_reset_as_product_owned_assets(project, t
         assert (content / path).with_suffix(".tip.png").is_file()
     native = [read_dson(path)["modifier_library"][0] for path in content.rglob("*.dsf")]
     master = next(item for item in native if item["channel"]["label"] == "Add Pebble" and "formulas" in item)
-    assert sorted(link["operations"][1]["val"] for link in master["formulas"]) == [.7, 1, 1, 1]
-    assert len([item for item in native if item["channel"].get("visible") is False]) == 2
+    half_master = next(item for item in native if item["channel"]["label"] == "Around the Edges"
+                       and "formulas" in item)
+    full_links = {link["output"]: link["operations"][1]["val"] for link in master["formulas"]}
+    half_links = {link["output"]: link["operations"][1]["val"] for link in half_master["formulas"]}
+    assert full_links.keys() == half_links.keys()
+    assert sorted(full_links.values()) == [.7, 1, 1]
+    assert sorted(half_links.values()) == [.25, .6, 1]
+    assert not [item for item in native if item["channel"].get("visible") is False]
+    assert any(item["channel"]["label"] == "Pebble Fit Base" for item in native)
     for label in ("Brow Detail", "Cheek Detail"):
         control, = (item for item in native if item["channel"]["label"] == label)
         assert control["channel"]["visible"] and not control.get("formulas")
@@ -163,13 +176,101 @@ def test_compiles_reviewed_variants_and_reset_as_product_owned_assets(project, t
     assert all(row["keys"] == [[0, 0]] for row in read_dson(content / reset)["scene"]["animations"])
 
 
-@pytest.mark.parametrize("changed", ["source", "geometry", "archive", "validation"])
+def test_refinement_is_driven_by_foundation_and_the_live_dial_not_a_preset(project, tmp_path):
+    product, _, _, target = project
+    root, _ = _record(project, tmp_path, refine=True)
+    content = tmp_path / "Content"
+    details = {"review": []}
+    source = SimpleNamespace(generation="G8.1", uv="Base 8.1 Female")
+    assert integrate_preset_shapes(content, details, product, target, root, source, "Pebble", lambda _: None)
+    assert len(details["shape_presets"]) == 3
+    controls = {item["channel"]["label"]: item for path in content.rglob("*.dsf")
+                for item in read_dson(path)["modifier_library"]}
+    refinement = controls["Brow Detail on Foundation"]
+    assert refinement["channel"]["visible"] is False
+    sum_link, gate = refinement["formulas"]
+    assert sum_link["output"] == gate["output"] == f"Genesis9:#{refinement['id']}?value"
+    assert sum_link["operations"][0]["url"].endswith(f"#{controls['Brow Detail']['id']}?value")
+    assert gate["stage"] == "mult"
+    assert gate["operations"][0]["url"].endswith(f"#{controls['Pebble Fit Base']['id']}?value")
+    for label in ("Add Pebble", "Around the Edges"):
+        assert all(refinement["id"] not in link["output"] for link in controls[label]["formulas"])
+
+
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("bad_rig", [False, True])
+def test_optional_fits_are_independent_and_leave_presets_unchanged(project, tmp_path, stale, bad_rig):
+    from test_oral_fit import approved_review
+    from test_reviewed_body_rig import _fit as approved_rig, _stock as stock_rig
+
+    product, _, _, target = project
+    target_doc = read_dson(target / G9_GEOMETRY)
+    target_doc["node_library"] = stock_rig()["node_library"]
+    write(target / G9_GEOMETRY, target_doc)
+    root, recipe_path = _record(project, tmp_path, refine=True)
+    mouth = write(target / G9_MOUTH, {"geometry_library": [{"id": "Mouth", "vertices": {"count": 3}}]})
+    recipe = read_dson(recipe_path)
+    fit = approved_review(preset_state_key(FULL), preset_state_key(SOFT))
+    fit.update(mouth_sha256="stale" if stale else file_digest(mouth), setback_cm=-.22,
+               lower_jaw={"foundation": [[0, 1, 0], [0, 1, 0]]})
+    recipe["mouth_fit"] = fit
+    rig = approved_rig()
+    poses = rig["metrics"]["poses"]
+    poses.update({preset_state_key(path): poses["preset.full"].copy() for path in (FULL, SOFT)})
+    if bad_rig:
+        rig["drivers"]["foundation"]["lowerjaw"] = [[0, 1, 0], [0, 1, 0]]
+    recipe["body_rig"] = rig
+    write(recipe_path, recipe)
+    content = tmp_path / "Content"
+    details = {"review": []}
+    source = SimpleNamespace(generation="G8.1", uv="Base 8.1 Female")
+    assert integrate_preset_shapes(content, details, product, target, root, source, "Pebble", lambda _: None)
+    assert len(details["shape_presets"]) == 3
+    rig_assets = list(content.rglob("*BodyRig.dsf"))
+    if bad_rig:
+        assert not rig_assets and "body_rig" not in details
+        assert any("must not target facial" in item["reason"] for item in details["review"])
+    else:
+        rig_asset, = rig_assets
+        control, = read_dson(rig_asset)["modifier_library"]
+        assert details["body_rig"]["status"] == "linked"
+        assert all(control["id"] not in (content / path).read_text() for path in details["shape_presets"])
+    assets = [read_dson(path)["modifier_library"][0] for path in content.rglob("*MouthClearance.dsf")]
+    if stale:
+        assert not assets and "mouth_fit" not in details
+        assert any("changed since review" in item["reason"] for item in details["review"])
+        return
+    driver, = (item for item in assets if "morph" not in item)
+    follower, = (item for item in assets if "morph" in item)
+    assert driver["id"] == follower["id"]
+    assert follower["parent"].endswith("Genesis9Mouth.dsf#Mouth")
+    assert follower["morph"]["deltas"]["values"] == [[i, 0, 0, -.22] for i in range(3)]
+    assert all(row["channel"]["visible"] is False and row["channel"]["auto_follow"] for row in assets)
+    assert len(driver["formulas"]) == 3
+    assert all(driver["id"] not in (content / path).read_text() for path in details["shape_presets"])
+    assert details["mouth_fit"].startswith("Included:")
+
+
+@pytest.mark.parametrize("changed", ["source", "geometry", "archive", "validation", "combination", "legacy"])
 def test_stale_or_failed_review_keeps_material_export_intact(project, tmp_path, changed):
     product, _, library, target = project
     root, recipe = _record(project, tmp_path)
     if changed == "validation":
         doc = read_dson(recipe)
         doc["validated_states"][preset_state_key(FULL)]["new_contacts"] = 1
+        write(recipe, doc)
+    elif changed == "legacy":
+        doc = read_dson(recipe)
+        doc["schema"] = "daz-forge-reviewed-preset-shapes/1"
+        write(recipe, doc)
+    elif changed == "combination":
+        archive = recipe.with_name("fit.npz")
+        with np.load(archive) as fit:
+            states = dict(fit)
+        states[preset_state_key(FULL)] += .001
+        np.savez(archive, **states)
+        doc = read_dson(recipe)
+        doc["fit_sha256"] = file_digest(archive)
         write(recipe, doc)
     else:
         path = {"source": library / FULL, "geometry": target / G9_GEOMETRY,

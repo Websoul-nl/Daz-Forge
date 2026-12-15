@@ -24,6 +24,7 @@ from forge.analyzer.support import parse_support_metadata
 from forge.character_conversion.figure_profiles import FIGURE_PROFILES, figure_profile
 from forge.character_conversion.preset_shape_export import SCHEMA as REVIEWED_SHAPE_SCHEMA
 from forge.character_conversion.preset_shape_export import integrate_preset_shapes, reviewed_recipe
+from forge.character_conversion.automatic_body_rig import integrate_primary_body_rig
 from forge.character_conversion.actor_fidelity import integrate_actor_fidelity
 from forge.character_conversion.product_actor import integrate_actor
 from forge.character_conversion.product_morphs import calibration_for_source, integrate_primary_dials, local_shape_calibration
@@ -743,6 +744,8 @@ def _integrate_calibrated_actor(content, details, installed, library, calibratio
     libraries = tuple(dict.fromkeys((*installed.roots, library)))
     title = g9_product_name(name)
     integrate_shape_controls(content, details, installed, libraries, calibration, title)
+    integrate_primary_body_rig(content, details, library, figure_profile(source).gender, progress,
+                               studio=studio, check_cancel=check_cancel)
     actors = {entry.file for entry in installed.declarations
               if entry.file and entry.file.suffix.casefold() == ".duf"
               and entry.hint and entry.hint.content_type.casefold() == "actor/character"}
@@ -783,7 +786,8 @@ def _build_material_dim(inspection, request, metadata, target, g9_library, progr
                        if reviewed_recipe(shape_calibration, figure_profile(source), inspection.installed)),
                       sources[0] if sources else None)
         reviewed = integrate_preset_shapes(content, details, inspection.installed, g9_library, shape_calibration,
-                                           source, request.metadata.name, progress)
+                                           source, request.metadata.name, progress, automatic_rig=True,
+                                           studio=studio, check_cancel=check_cancel)
         calibration = calibration_for_source(source, shape_calibration) if len(sources) == 1 else None
         if not reviewed and calibration is not None:
             _integrate_calibrated_actor(content, details, inspection.installed, g9_library, calibration, source,

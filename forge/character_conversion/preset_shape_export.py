@@ -9,9 +9,13 @@ from zipfile import BadZipFile
 
 import numpy as np
 
+from forge.cancellation import no_cancel
+from forge.character_conversion.automatic_body_rig import integrate_preset_body_rig
 from forge.character_conversion.figure_profiles import figure_profile
+from forge.character_conversion.oral_fit import mouth_fit_documents
 from forge.character_conversion.preset_shape_plan import discover_shape_plan, file_digest
 from forge.character_conversion.product_morphs import _morph_asset
+from forge.character_conversion.reviewed_body_rig import body_rig_document
 from forge.character_conversion.shape_controls import _controller, _dial_url
 from forge.library_setup import G9_GEOMETRY
 from forge.material_converter.naming import g9_product_name
@@ -19,7 +23,7 @@ from forge.material_converter.pbr_presets import read_dson
 from forge.material_converter.preset_icons import write_preset_icons
 
 
-SCHEMA = "daz-forge-reviewed-preset-shapes/1"
+SCHEMA = "daz-forge-reviewed-preset-shapes/2"
 
 
 def reviewed_recipe(root, profile, installed):
@@ -55,7 +59,9 @@ def _component(value):
 
 
 def _verify_fit(recipe, plan, target):
-    if recipe["schema"] != SCHEMA or recipe["inputs"] != plan.inputs:
+    if recipe["schema"] != SCHEMA:
+        raise ValueError("This product needs a review of the shared dial combinations.")
+    if recipe["inputs"] != plan.inputs:
         raise ValueError("The source figure, presets, or their linked dials changed since fit review.")
     if recipe["target_sha256"] != file_digest(target):
         raise ValueError("The mapped Genesis 9 base changed since fit review.")
@@ -74,7 +80,7 @@ def _verify_fit(recipe, plan, target):
             raise ValueError(f"Shape validation failed for {state}.")
 
 
-def _shape_documents(installed, profile, title, geometry, plan, fits):
+def _shape_documents(installed, profile, title, geometry, plan, fits, *, fitted_features=None):
     count = geometry["vertices"]["count"]
     parent = quote("/" + G9_GEOMETRY.as_posix()) + "#" + quote(geometry["id"], safe="")
     ns = "DazForgeShape" + _key(f"{installed.metadata.product_token}/{title}")
@@ -91,6 +97,10 @@ def _shape_documents(installed, profile, title, geometry, plan, fits):
     def node(key):
         identifier = ns + _key(key)
         return identifier, (morph_root / (identifier + ".dsf")).as_posix()
+
+    def dial_url(key):
+        modifier, path = morphs[key]
+        return _dial_url(path, modifier)
 
     def morph(key, label, motion, visible):
         if not np.any(np.abs(motion) >= 1e-6):
@@ -114,11 +124,30 @@ def _shape_documents(installed, profile, title, geometry, plan, fits):
         presets[path] = target
 
     foundation = array("foundation")
-    foundation_exists = morph("foundation", "Foundation", foundation, False)
+    foundation_exists = morph("foundation", title + " Fit Base", foundation, True)
     components = {dial: array("dial." + dial) for dial in plan.dials}
     for dial, motion in components.items():
         if not morph("dial." + dial, plan.dials[dial], motion, True):
             raise ValueError(f"The reviewed shape for {dial} has no usable deltas.")
+    refinements = {}
+    for dial in components:
+        key = "foundation.dial." + dial
+        if key not in fits:
+            continue
+        motion = array(key)
+        if not morph(key, plan.dials[dial] + " on Foundation", motion, False):
+            continue
+        if not foundation_exists:
+            raise ValueError("A foundation refinement needs a shared Foundation.")
+        modifier, path = morphs[key]
+        # Refine the same live dial on the fitted base, regardless of which preset set it.
+        output = f"Genesis9:#{modifier}?value"
+        documents[path]["modifier_library"][0]["formulas"] = [
+            {"output": output, "operations": [{"op": "push", "url": dial_url("dial." + dial)},
+                                              {"op": "push", "val": 1}, {"op": "mult"}]},
+            {"output": output, "stage": "mult", "operations": [{"op": "push", "url": dial_url("foundation")}]},
+        ]
+        refinements[dial] = motion
     masters = []
     for origin, amounts in plan.presets.items():
         label = g9_product_name(PurePosixPath(origin).stem)
@@ -131,14 +160,16 @@ def _shape_documents(installed, profile, title, geometry, plan, fits):
         expected = foundation.copy()
         for dial, value in amounts.items():
             expected += components[dial] * value
+            if dial in refinements:
+                expected += refinements[dial] * value
         target = array(key)
         if not np.any(np.abs(target) >= 1e-6):
             raise ValueError(f"The reviewed combination for {label} has no usable deltas.")
+        if np.linalg.norm(target - expected, axis=1).max() > .0001:
+            raise ValueError(f"The reviewed combination for {label} does not match the shared dials.")
         if foundation_exists:
             keys["foundation"] = 1
-        if morph("balance." + key, label, target - expected, False):
-            keys["balance." + key] = 1
-        links = [(_dial_url(morphs[part][1], morphs[part][0]), value) for part, value in keys.items()]
+        links = [(dial_url(part), value) for part, value in keys.items()]
         documents[path] = _controller(path, identifier, label, links, profile.gender)
         masters.append(identifier)
         add_preset(origin, label, amounts, {identifier: 1}, origin)
@@ -155,16 +186,21 @@ def _shape_documents(installed, profile, title, geometry, plan, fits):
                 for identifier in reset_ids
             ]},
         }
+    if fitted_features:
+        documents.update(fitted_features(morphs))
     return documents, {row["file"]: row for row in rows.values()}
 
 
-def integrate_preset_shapes(content, details, installed, g9_library, root, source, name, progress):
+def integrate_preset_shapes(content, details, installed, g9_library, root, source, name, progress, *,
+                            automatic_rig=False, studio=None, check_cancel=no_cancel):
     """Publish known reviewed fits; keep material exports intact when shapes need review."""
     profile = figure_profile(source)
     recipe_path = reviewed_recipe(root, profile, installed)
     if recipe_path is None:
         return False
     written = []
+    fitted = {}
+    shared = {}
     try:
         progress("Checking reviewed Genesis 9 shaping presets")
         recipe = json.loads(recipe_path.read_bytes())
@@ -182,8 +218,34 @@ def integrate_preset_shapes(content, details, installed, g9_library, root, sourc
         if recipe["fit_sha256"] != file_digest(archive):
             raise ValueError("The shape deltas changed since fit review.")
         geometry, = read_dson(target)["geometry_library"]
+        title = _component(g9_product_name(name))
+        pose_keys = tuple(preset_state_key(path) for path, weights in plan.presets.items() if weights)
+
+        def features(morphs):
+            shared.update(morphs)
+            optional = {}
+            for key, label in (("mouth_fit", "Genesis 9 mouth fit"), ("body_rig", "Genesis 9 body rig")):
+                fit = recipe.get(key)
+                if fit is None:
+                    continue
+                try:
+                    if key == "mouth_fit":
+                        optional.update(mouth_fit_documents(fit, g9_library, morphs, title, profile.gender, pose_keys))
+                        fitted[key] = "Included: verified closed and open jaw clearance"
+                    else:
+                        path, doc, bones = body_rig_document(
+                            fit, read_dson(target), morphs, title, profile.gender, pose_keys,
+                        )
+                        optional[path] = doc
+                        fitted[key] = {"status": "linked", "bones": bones, "character_jcms_transferred": False}
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    details["review"].append({"route": "Shape", "target": label, "reason": f"Not exported: {exc}"})
+            return optional
+
         with np.load(archive, allow_pickle=False) as fits:
-            documents, rows = _shape_documents(installed, profile, _component(g9_product_name(name)), geometry, plan, fits)
+            documents, rows = _shape_documents(
+                installed, profile, title, geometry, plan, fits, fitted_features=features,
+            )
         for path, document in documents.items():
             destination = content / path
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -207,8 +269,14 @@ def integrate_preset_shapes(content, details, installed, g9_library, root, sourc
                                           "reason": f"Thumbnail unavailable: {exc}"})
         details["shape_presets"] = rows
         details["shape_dials"] = plan.dials
+        details.update(fitted)
+        if automatic_rig and "body_rig" not in fitted:
+            integrate_preset_body_rig(content, details, g9_library, title, profile.gender, shared, progress,
+                                      studio=studio, check_cancel=check_cancel)
         details["review"].append({"route": "Shape", "target": "Genesis 9 rigging",
-                                  "reason": "Review joints, expression correctives, and followers in DAZ Studio."})
+                                  "reason": ("Verified body joint fit included. Review expression correctives and followers."
+                                             if "body_rig" in details else
+                                             "Review joints, expression correctives, and followers in DAZ Studio.")})
     except (OSError, ValueError, KeyError, TypeError, BadZipFile) as exc:
         for path in written:
             path.unlink(missing_ok=True)
